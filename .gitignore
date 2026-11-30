@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+.agents/
+.aistudio/
+.antigravity/
+.vscode/
+public/assets/aistudio/
+package-lock.json

@@ -23,7 +23,7 @@ export const CATEGORY_ICON_OPTIONS = [
   { id: 'landmark', label: 'EMI / Bank' },
   { id: 'shield', label: 'Insurance' },
   { id: 'piggy-bank', label: 'Savings / FD' },
-  { id: 'receipt', label: 'Tax / Bills' },
+  { id: 'receipt', label: 'Bills / Receipts' },
   { id: 'shopping-bag', label: 'Shopping' },
   { id: 'home', label: 'Home' },
   { id: 'car', label: 'Transport' },

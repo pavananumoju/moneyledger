@@ -1,10 +1,33 @@
 import type {
+  Category,
   CurrencyCode,
   RecurringFrequency,
   RecurringObligation,
   ScheduledOccurrence,
   Transaction,
+  TransactionScope,
 } from '../types';
+
+export function getCategoryScope(
+  cat: Pick<Category, 'id' | 'name' | 'kind' | 'scope'>
+): TransactionScope {
+  if (cat.scope === 'personal') return 'personal';
+  if (cat.scope === 'shared') return 'shared';
+  if (cat.id.startsWith('cat_ft_')) return 'personal';
+  const lower = (cat.name || '').toLowerCase();
+  const isExplicitShared =
+    cat.kind === 'event' ||
+    lower.includes('pregnancy') ||
+    lower.includes('baby shower') ||
+    lower.includes('babyshower');
+  return isExplicitShared ? 'shared' : 'personal';
+}
+
+export function isCategoryActive(
+  cat?: Pick<Category, 'isActive'> | null
+): boolean {
+  return cat?.isActive !== false;
+}
 
 export function getCurrencySymbol(_currency: CurrencyCode = 'INR'): string {
   return '₹';
@@ -16,6 +39,54 @@ export function formatMoney(amount: number, _currency: CurrencyCode = 'INR'): st
     currency: 'INR',
     maximumFractionDigits: amount % 1 === 0 ? 0 : 2,
   }).format(amount);
+}
+
+export function formatDisplayMoney(
+  amount: number,
+  currency: CurrencyCode = 'INR',
+  hidden = false
+): string {
+  if (hidden) return '₹••••';
+  return formatMoney(amount, currency);
+}
+
+export function getTransactionBalance(
+  tx: Pick<Transaction, 'amount' | 'totalAmount'>
+): number {
+  if (!tx.totalAmount || !Number.isFinite(tx.totalAmount) || tx.totalAmount <= tx.amount) {
+    return 0;
+  }
+  return Math.round((tx.totalAmount - tx.amount) * 100) / 100;
+}
+
+export function getPendingBalancesSummary(transactions: Transaction[]): {
+  count: number;
+  pendingTotal: number;
+  items: Transaction[];
+} {
+  const items = transactions
+    .filter((tx) => tx.type !== 'income' && getTransactionBalance(tx) > 0)
+    .sort((a, b) => {
+      const ad = a.balanceDueDate || '9999-99-99';
+      const bd = b.balanceDueDate || '9999-99-99';
+      if (ad !== bd) return ad.localeCompare(bd);
+      return b.date.localeCompare(a.date);
+    });
+  const pendingTotal = items.reduce((s, tx) => s + getTransactionBalance(tx), 0);
+  return { count: items.length, pendingTotal, items };
+}
+
+export function formatDayGroupLabel(dateStr: string, todayStr: string = toISODate()): string {
+  if (dateStr === todayStr) return 'Today';
+  const diff = diffDays(dateStr, todayStr);
+  if (diff === 1) return 'Yesterday';
+  if (diff === -1) return 'Tomorrow';
+  const d = parseISODate(dateStr);
+  return d.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 export function toISODate(date: Date = new Date()): string {
@@ -98,6 +169,40 @@ export function frequencyLabel(freq: RecurringFrequency): string {
     case 'yearly':
       return 'Yearly';
   }
+}
+
+export function getTransactionRecurrence(
+  tx: Pick<Transaction, 'title' | 'categoryId' | 'recurringId' | 'notes'>,
+  recurringList: RecurringObligation[] = []
+): RecurringFrequency | null {
+  if (tx.recurringId) {
+    const byId = recurringList.find((r) => r.id === tx.recurringId);
+    if (byId) return byId.frequency;
+  }
+
+  const notesLower = (tx.notes || '').toLowerCase();
+  const scheduledMatch = notesLower.match(
+    /\bscheduled\s+(weekly|monthly|quarterly|half_yearly|half-yearly|yearly)\b/
+  );
+  if (scheduledMatch) {
+    const raw = scheduledMatch[1].replace(/-/g, '_') as RecurringFrequency;
+    return raw;
+  }
+
+  const cleanTitle = (tx.title || '').trim().toLowerCase();
+  if (cleanTitle && recurringList.length > 0) {
+    const exactMatch = recurringList.find(
+      (r) =>
+        r.title.trim().toLowerCase() === cleanTitle &&
+        (!tx.categoryId || r.categoryId === tx.categoryId)
+    );
+    if (exactMatch) return exactMatch.frequency;
+
+    const titleOnly = recurringList.filter((r) => r.title.trim().toLowerCase() === cleanTitle);
+    if (titleOnly.length === 1) return titleOnly[0].frequency;
+  }
+
+  return null;
 }
 
 export function projectRecurringInRange(
@@ -192,19 +297,63 @@ export function getYearBounds(year: number): { start: string; end: string } {
 export function exportTransactionsCSV(
   transactions: Transaction[],
   _currency: CurrencyCode,
-  filename: string
+  filename: string,
+  options?: {
+    categories?: Category[];
+    recurring?: RecurringObligation[];
+  }
 ): void {
+  const catMap = new Map((options?.categories || []).map((c) => [c.id, c]));
+  const catByName = new Map(
+    (options?.categories || []).map((c) => [c.name.trim().toLowerCase(), c])
+  );
+  const recurringList = options?.recurring || [];
+  const recMap = new Map(recurringList.map((r) => [r.id, r]));
+
   const headers = [
     'Date',
     'Title',
     'Type',
     'Category / Event Book',
+    'Category Kind',
+    'Category Scope',
+    'Category Active',
+    'Category Closed (Read-Only)',
+    'Category Budget Limit (INR)',
+    'Category Split Ratio (%)',
     'Scope',
+    'Payment Status',
+    'Paid in Full Toggle',
+    'Pending Balance Toggle',
+    'Is Advance / Pay-Later',
+    'Is Zero-Advance Booking',
+    'Is Multi-Payer / Split',
+    'Has Additional Charges',
+    'Has Tip',
+    'Is Recurring',
     'Paid By',
-    'Amount (INR)',
+    'All Payers',
+    'Payment Count',
+    'Paid Amount (INR)',
+    'Base Amount (INR)',
+    'Total Bill (INR)',
+    'Additional Charges (INR)',
+    'Additional Note',
+    'Tip (INR)',
+    'Tip Note',
+    'Pending Balance (INR)',
+    'Balance Due Date',
+    'Recurrence Frequency',
+    'Recurring Rule Name',
+    'Recurring Rule ID',
     'Tax Deductible',
+    'Payment Breakdown',
     'Notes',
     'Receipt Summary',
+    'Entry ID',
+    'Category ID',
+    'Paid By UID',
+    'Created By UID',
   ];
 
   const escapeCsv = (val: string | number | boolean | undefined): string => {
@@ -215,18 +364,95 @@ export function exportTransactionsCSV(
     return str;
   };
 
-  const rows = transactions.map((tx) => [
-    escapeCsv(tx.date),
-    escapeCsv(tx.title),
-    escapeCsv(tx.type.toUpperCase()),
-    escapeCsv(tx.categoryName),
-    escapeCsv(tx.scope),
-    escapeCsv(tx.paidByName),
-    escapeCsv(tx.amount),
-    escapeCsv(tx.isTaxDeductible ? 'Yes' : 'No'),
-    escapeCsv(tx.notes),
-    escapeCsv(tx.receiptSummary || ''),
-  ]);
+  const rows = transactions.map((tx) => {
+    const pending = getTransactionBalance(tx);
+    const cat =
+      catMap.get(tx.categoryId) ||
+      catByName.get((tx.categoryName || '').trim().toLowerCase());
+    const rec = tx.recurringId ? recMap.get(tx.recurringId) : undefined;
+    const freq = getTransactionRecurrence(tx, recurringList);
+    const paymentsArr = Array.isArray(tx.payments) ? tx.payments : [];
+    const isMultiPayer = paymentsArr.length > 1;
+    const isZeroAdvance = tx.type !== 'income' && tx.amount <= 0 && pending > 0;
+    const isAdvance = Boolean(tx.totalAmount && (tx.totalAmount > tx.amount || pending > 0));
+    const isPaidInFull = tx.type !== 'income' && pending === 0;
+    const hasPending = tx.type !== 'income' && pending > 0;
+    const hasExtra = Boolean(tx.additionalAmount && tx.additionalAmount > 0);
+    const hasTip = Boolean(tx.tipAmount && tx.tipAmount > 0);
+    const isRecurring = Boolean(freq || tx.recurringId);
+    const totalBill = tx.totalAmount && tx.totalAmount > 0 ? Math.max(tx.totalAmount, tx.amount) : tx.amount;
+    const extras = (tx.additionalAmount || 0) + (tx.tipAmount || 0);
+    const baseAmount = Math.max(0, Math.round((totalBill - extras) * 100) / 100);
+    const paymentStatus =
+      tx.type === 'income'
+        ? 'Received'
+        : isZeroAdvance
+          ? 'Unpaid (₹0 Advance)'
+          : pending > 0
+            ? 'Pending Balance'
+            : 'Paid in Full';
+
+    const breakdown =
+      paymentsArr.length > 0
+        ? paymentsArr
+            .map(
+              (p) =>
+                `${p.paidByName}: ${p.amount} (${p.date}${p.label ? ` · ${p.label}` : ''}${p.note ? ` · ${p.note}` : ''})`
+            )
+            .join(' | ')
+        : '';
+    const allPayers =
+      paymentsArr.length > 1
+        ? Array.from(new Set(paymentsArr.map((p) => p.paidByName))).join(' + ')
+        : tx.paidByName;
+    const paymentCount = paymentsArr.length > 0 ? paymentsArr.length : tx.amount > 0 ? 1 : 0;
+
+    return [
+      escapeCsv(tx.date),
+      escapeCsv(tx.title),
+      escapeCsv(tx.type.toUpperCase()),
+      escapeCsv(tx.categoryName),
+      escapeCsv(cat ? cat.kind : ''),
+      escapeCsv(cat ? getCategoryScope(cat) : ''),
+      escapeCsv(cat ? (isCategoryActive(cat) ? 'Yes' : 'No') : ''),
+      escapeCsv(cat ? (isCategoryActive(cat) ? 'No' : 'Yes') : ''),
+      escapeCsv(cat ? cat.budgetLimit : ''),
+      escapeCsv(cat ? cat.splitRatio : ''),
+      escapeCsv(tx.scope),
+      escapeCsv(paymentStatus),
+      escapeCsv(isPaidInFull ? 'Yes' : 'No'),
+      escapeCsv(hasPending ? 'Yes' : 'No'),
+      escapeCsv(isAdvance ? 'Yes' : 'No'),
+      escapeCsv(isZeroAdvance ? 'Yes' : 'No'),
+      escapeCsv(isMultiPayer ? 'Yes' : 'No'),
+      escapeCsv(hasExtra ? 'Yes' : 'No'),
+      escapeCsv(hasTip ? 'Yes' : 'No'),
+      escapeCsv(isRecurring ? 'Yes' : 'No'),
+      escapeCsv(allPayers),
+      escapeCsv(allPayers),
+      escapeCsv(paymentCount),
+      escapeCsv(tx.amount),
+      escapeCsv(baseAmount),
+      escapeCsv(totalBill),
+      escapeCsv(tx.additionalAmount || 0),
+      escapeCsv(tx.additionalNote || ''),
+      escapeCsv(tx.tipAmount || 0),
+      escapeCsv(tx.tipNote || ''),
+      escapeCsv(pending),
+      escapeCsv(pending > 0 ? tx.balanceDueDate || '' : ''),
+      escapeCsv(freq ? frequencyLabel(freq) : 'One-Time'),
+      escapeCsv(rec?.title || ''),
+      escapeCsv(tx.recurringId || ''),
+      escapeCsv(tx.isTaxDeductible ? 'Yes' : 'No'),
+      escapeCsv(breakdown),
+      escapeCsv(tx.notes),
+      escapeCsv(tx.receiptSummary || ''),
+      escapeCsv(tx.id),
+      escapeCsv(tx.categoryId),
+      escapeCsv(tx.paidByUid),
+      escapeCsv(tx.createdByUid || ''),
+    ];
+  });
 
   const csvContent =
     '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows.map((r) => r.join(','))].join('\r\n');
@@ -244,13 +470,13 @@ export function exportTransactionsCSV(
 
 export const STARTER_CATEGORIES = [
   {
-    name: 'Mutual Funds & SIPs',
+    name: 'SIPs',
     kind: 'savings' as const,
     color: '#0D9488',
     icon: 'piggy-bank',
     budgetLimit: 100000,
     splitRatio: 50,
-    isTaxDeductibleDefault: true,
+    isTaxDeductibleDefault: false,
   },
   {
     name: 'Family Events & Milestones',
@@ -268,16 +494,16 @@ export const STARTER_CATEGORIES = [
     icon: 'landmark',
     budgetLimit: 45000,
     splitRatio: 50,
-    isTaxDeductibleDefault: true,
+    isTaxDeductibleDefault: false,
   },
   {
-    name: 'LIC & Health Insurance',
+    name: 'Insurance',
     kind: 'recurring' as const,
     color: '#059669',
     icon: 'shield',
     budgetLimit: 60000,
     splitRatio: 50,
-    isTaxDeductibleDefault: true,
+    isTaxDeductibleDefault: false,
   },
   {
     name: 'FDs & Savings',
@@ -289,13 +515,13 @@ export const STARTER_CATEGORIES = [
     isTaxDeductibleDefault: false,
   },
   {
-    name: 'Taxes & Subscriptions',
+    name: 'Subscriptions',
     kind: 'recurring' as const,
     color: '#7C3AED',
     icon: 'receipt',
     budgetLimit: 30000,
     splitRatio: 50,
-    isTaxDeductibleDefault: true,
+    isTaxDeductibleDefault: false,
   },
   {
     name: 'Daily Living & Groceries',
@@ -378,10 +604,16 @@ export function getMonthPaceComparison(transactions: Transaction[], today: Date 
 
   for (const tx of transactions) {
     if (tx.type !== 'expense') continue;
-    if (tx.date >= `${curPrefix}-01` && tx.date <= curEnd) {
-      thisMonthToDate += tx.amount;
-    } else if (tx.date >= prevStart && tx.date <= prevEnd) {
-      lastMonthSamePeriod += tx.amount;
+    const tranches =
+      Array.isArray(tx.payments) && tx.payments.length > 0
+        ? tx.payments.map((p) => ({ date: p.date || tx.date, amount: p.amount }))
+        : [{ date: tx.date, amount: tx.amount }];
+    for (const p of tranches) {
+      if (p.date >= `${curPrefix}-01` && p.date <= curEnd) {
+        thisMonthToDate += p.amount;
+      } else if (p.date >= prevStart && p.date <= prevEnd) {
+        lastMonthSamePeriod += p.amount;
+      }
     }
   }
 

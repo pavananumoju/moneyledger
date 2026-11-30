@@ -3,37 +3,50 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
   doc,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
   query,
+  where,
 } from 'firebase/firestore';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import {
   Bell,
+  BellRing,
   BookOpen,
   CalendarClock,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
   LayoutDashboard,
   ListFilter,
   Moon,
   Plus,
+  RefreshCw,
   Settings,
   Sun,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
+  cleanupDuplicateStarterCategories,
   clearAllNotifications,
+  ensureKnownHouseholdId,
   ensureUserProfile,
   joinHouseholdByCode,
   markNotificationsRead,
   markRecurringPaid,
+  recoverActiveHouseholdForUser,
   sendPartnerTestPush,
   setHouseholdPushSubscriptionsCache,
   updateUserPreferences,
+  repairTransactionPayers,
 } from './services/householdService';
 import type {
   Category,
   Household,
+  HouseholdCollaborator,
   HouseholdMember,
   HouseholdNotification,
   HouseholdPushSubscription,
@@ -42,16 +55,24 @@ import type {
   Transaction,
   UserProfile,
 } from './types';
+import { buildGenericBackupPayload, getTransactionPayments, saveAutoBackupSnapshot } from './utils/backup';
 import {
-  formatMoney,
+  formatDisplayMoney,
   formatShortDate,
+  frequencyLabel,
+  getCategoryScope,
   getMonthBounds,
   getMonthPaceComparison,
   getOverdueRecurring,
+  getPendingBalancesSummary,
+  getTransactionBalance,
+  isCategoryActive,
   projectRecurringInRange,
   toISODate,
   triggerHaptic,
 } from './utils/finance';
+import { clearCacheAndReloadApp } from './utils/appUpdate';
+import { APP_VERSION } from './version';
 import {
   capturePendingInviteFromUrl,
   clearPendingInvite,
@@ -60,7 +81,7 @@ import { AuthGate } from './components/AuthGate';
 import { CalendarTimelineView } from './components/CalendarTimelineView';
 import { CategoryIcon } from './components/CategoryIcon';
 import { EventBooksView } from './components/EventBooksView';
-import { CategoryAllocationChart } from './components/InteractiveCharts';
+import { HomepageAnalyticsHub } from './components/InteractiveCharts';
 import { LedgerHistoryView } from './components/LedgerHistoryView';
 import {
   LiveNotificationBanner,
@@ -75,6 +96,10 @@ import {
   TransactionModal,
   type TransactionPrefill,
 } from './components/TransactionModal';
+import {
+  NudgePartnerModal,
+  type NudgeTargetContext,
+} from './components/NudgePartnerModal';
 import { usePushNotifications } from './hooks/usePushNotifications';
 
 const TAB_ORDER: NavTab[] = ['overview', 'events', 'recurring', 'ledger', 'settings'];
@@ -86,7 +111,9 @@ export default function App() {
   const [householdId, setHouseholdId] = useState<string>('');
 
   const [household, setHousehold] = useState<Household | null>(null);
+  const [householdLoading, setHouseholdLoading] = useState(false);
   const [members, setMembers] = useState<HouseholdMember[]>([]);
+  const [collaborators, setCollaborators] = useState<HouseholdCollaborator[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [recurring, setRecurring] = useState<RecurringObligation[]>([]);
@@ -97,6 +124,13 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [tabDirection, setTabDirection] = useState<number>(1);
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
+  const [ledgerPendingOnly, setLedgerPendingOnly] = useState(false);
+  const [ledgerDateRange, setLedgerDateRange] = useState<{ from: string; to: string } | null>(null);
+  const [upcomingWindowDays, setUpcomingWindowDays] = useState<10 | 15 | 30>(15);
+  const [recurringScheduleWindow, setRecurringScheduleWindow] = useState<5 | 15 | 30>(30);
+  const [dueSoonExpanded, setDueSoonExpanded] = useState(false);
+  const [overdueExpanded, setOverdueExpanded] = useState(false);
+  const [pendingBalancesExpanded, setPendingBalancesExpanded] = useState(false);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof document !== 'undefined') {
@@ -105,11 +139,22 @@ export default function App() {
     return false;
   });
 
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() => {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('moneyledger_privacy') === 'true';
+    }
+    return false;
+  });
+  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(null);
+  const [updatingApp, setUpdatingApp] = useState(false);
+
   const [txModalOpen, setTxModalOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [txPrefill, setTxPrefill] = useState<TransactionPrefill | null>(null);
   const [defaultTxDate, setDefaultTxDate] = useState<string | undefined>(undefined);
   const [defaultTxCatId, setDefaultTxCatId] = useState<string | undefined>(undefined);
+  const [nudgeModalOpen, setNudgeModalOpen] = useState(false);
+  const [nudgeTarget, setNudgeTarget] = useState<NudgeTargetContext | null>(null);
 
   const [notifOpen, setNotifOpen] = useState(false);
   const [liveBanner, setLiveBanner] = useState<ActiveToastPayload | null>(null);
@@ -123,6 +168,9 @@ export default function App() {
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const initialNotifLoadedRef = useRef(false);
   const bannerTimerRef = useRef<number | null>(null);
+  const versionCheckedAtRef = useRef<number>(0);
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
+  const versionUpdatedHandledRef = useRef<boolean>(false);
 
   const {
     pushSupported,
@@ -194,7 +242,20 @@ export default function App() {
       const prevIdx = TAB_ORDER.indexOf(activeTab);
       const nextIdx = TAB_ORDER.indexOf(next);
       setTabDirection(nextIdx >= prevIdx ? 1 : -1);
+      if (activeTab === 'events' && next !== 'events') {
+        setFocusedEventId(null);
+      }
+      if (activeTab === 'ledger' && next !== 'ledger') {
+        setLedgerPendingOnly(false);
+        setLedgerDateRange(null);
+      }
+      if (activeTab === 'recurring' && next !== 'recurring') {
+        setRecurringScheduleWindow(30);
+      }
       setActiveTab(next);
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
     },
     [activeTab]
   );
@@ -233,14 +294,110 @@ export default function App() {
     });
   };
 
+  const togglePrivacyMode = () => {
+    triggerHaptic(8);
+    setPrivacyMode((prev) => {
+      const next = !prev;
+      localStorage.setItem('moneyledger_privacy', String(next));
+      return next;
+    });
+  };
+
+  // Detect post-update launch and show push notification ("App updated to version <number>")
+  useEffect(() => {
+    if (!authReady || !user || !household || !userProfile || versionUpdatedHandledRef.current) return;
+    versionUpdatedHandledRef.current = true;
+
+    try {
+      const prevVersion = localStorage.getItem('moneyledger_app_version');
+      const swUpdatedFlag = localStorage.getItem('moneyledger_pending_update_notice') === '1';
+      if (swUpdatedFlag) {
+        localStorage.removeItem('moneyledger_pending_update_notice');
+      }
+
+      if (prevVersion && prevVersion !== APP_VERSION) {
+        localStorage.setItem('moneyledger_app_version', APP_VERSION);
+        const msg = `App updated to version ${APP_VERSION}`;
+        showToast(msg);
+        void showNotification('MoneyLedger', msg, {
+          tag: `ml-app-updated-${APP_VERSION}-${Date.now()}`,
+        });
+      } else {
+        if (!prevVersion) {
+          localStorage.setItem('moneyledger_app_version', APP_VERSION);
+        }
+        if (swUpdatedFlag) {
+          showToast(`App reloaded on latest version ${APP_VERSION}`);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [authReady, user, household, userProfile, showToast, showNotification]);
+
+  // Poll /api/version to detect server updates and guide user to Clear Cache & Reload
+  useEffect(() => {
+    if (!authReady || !user) return;
+
+    const checkServerVersion = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - versionCheckedAtRef.current < 60 * 1000) return;
+      versionCheckedAtRef.current = now;
+      try {
+        const res = await fetch('/api/version', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { version?: string };
+        if (data?.version && data.version !== APP_VERSION) {
+          setUpdateAvailableVersion(data.version);
+          if (notifiedUpdateVersionRef.current !== data.version) {
+            notifiedUpdateVersionRef.current = data.version;
+            void showNotification(
+              'MoneyLedger Update Available',
+              `Version ${data.version} is ready — tap Update Now or open Settings to Clear Cache & Reload.`,
+              { tag: `ml-update-available-${data.version}` }
+            );
+          }
+        } else if (data?.version === APP_VERSION) {
+          setUpdateAvailableVersion(null);
+        }
+      } catch {
+        // ignore offline/network errors
+      }
+    };
+
+    void checkServerVersion(true);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkServerVersion(false);
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      void checkServerVersion(false);
+    }, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [authReady, user, showNotification]);
+
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
       setUser(u);
       if (u) {
         try {
           const profile = await ensureUserProfile(u);
-          setUserProfile(profile);
-          setHouseholdId(profile.activeHouseholdId || '');
+          let activeId = profile.activeHouseholdId || '';
+          if (!activeId && profile.knownHouseholdIds && profile.knownHouseholdIds.length > 0) {
+            activeId = await recoverActiveHouseholdForUser(u.uid, profile.knownHouseholdIds);
+          }
+          if (activeId) {
+            setHouseholdLoading(true);
+            void ensureKnownHouseholdId(u.uid, activeId, profile.knownHouseholdIds);
+          }
+          setUserProfile({ ...profile, activeHouseholdId: activeId });
+          setHouseholdId(activeId);
         } catch (err) {
           console.error('Failed loading user profile:', err);
         }
@@ -248,6 +405,9 @@ export default function App() {
         setUserProfile(null);
         setHouseholdId('');
         setHousehold(null);
+        setHouseholdLoading(false);
+        setMembers([]);
+        setCollaborators([]);
       }
       setAuthReady(true);
     });
@@ -255,23 +415,53 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authReady || !user || !householdId) return;
+    if (!authReady || !user || !householdId) {
+      setHouseholdLoading(false);
+      return;
+    }
 
+    setHouseholdLoading(true);
     seenNotifIdsRef.current = new Set();
     initialNotifLoadedRef.current = false;
 
     let disconnectedHandled = false;
+    let verifyingAccess = false;
     const handleListenerError = (err: unknown, op: OperationType, path: string) => {
       const code = (err as { code?: string })?.code;
       if (code === 'permission-denied') {
-        if (!disconnectedHandled) {
+        if (disconnectedHandled || verifyingAccess) return;
+        verifyingAccess = true;
+        void (async () => {
+          try {
+            await user.getIdToken(true).catch(() => {});
+            const memberCheck = await getDocFromServer(
+              doc(db, 'households', householdId, 'members', user.uid)
+            );
+            if (memberCheck.exists()) {
+              verifyingAccess = false;
+              return;
+            }
+          } catch {
+            // Confirm disconnect if server verification fails
+          }
           disconnectedHandled = true;
+          setHouseholdLoading(false);
+          const recovered = await recoverActiveHouseholdForUser(
+            user.uid,
+            (userProfile?.knownHouseholdIds || []).filter((id) => id !== householdId)
+          );
+          if (recovered) {
+            setHouseholdId(recovered);
+            setUserProfile((prev) => (prev ? { ...prev, activeHouseholdId: recovered } : prev));
+            showToast('Reconnected to your household ledger');
+            return;
+          }
           setHouseholdId('');
           setHousehold(null);
           setUserProfile((prev) => (prev ? { ...prev, activeHouseholdId: '' } : prev));
           updateUserPreferences(user.uid, { activeHouseholdId: '' }).catch(() => {});
           showToast('Disconnected from shared ledger');
-        }
+        })();
         return;
       }
       handleFirestoreError(err, op, path);
@@ -282,6 +472,24 @@ export default function App() {
       (snap) => {
         if (snap.exists()) {
           setHousehold({ id: snap.id, ...(snap.data() as Omit<Household, 'id'>) });
+          setHouseholdLoading(false);
+        } else if (!snap.metadata.fromCache) {
+          setHousehold(null);
+          setHouseholdLoading(false);
+          void (async () => {
+            const recovered = await recoverActiveHouseholdForUser(
+              user.uid,
+              (userProfile?.knownHouseholdIds || []).filter((id) => id !== householdId)
+            );
+            if (recovered) {
+              setHouseholdId(recovered);
+              setUserProfile((prev) => (prev ? { ...prev, activeHouseholdId: recovered } : prev));
+            } else {
+              setHouseholdId('');
+              setUserProfile((prev) => (prev ? { ...prev, activeHouseholdId: '' } : prev));
+              updateUserPreferences(user.uid, { activeHouseholdId: '' }).catch(() => {});
+            }
+          })();
         }
       },
       (err) => handleListenerError(err, OperationType.GET, `households/${householdId}`)
@@ -296,46 +504,119 @@ export default function App() {
         handleListenerError(err, OperationType.LIST, `households/${householdId}/members`)
     );
 
+    const unsubCollaborators = onSnapshot(
+      collection(db, 'households', householdId, 'collaborators'),
+      (snap) => {
+        setCollaborators(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<HouseholdCollaborator, 'id'>),
+          }))
+        );
+      },
+      (err) => {
+        const code = (err as { code?: string })?.code;
+        if (code === 'permission-denied') {
+          setCollaborators([]);
+          return;
+        }
+        console.warn('[MoneyLedger] Failed listening to collaborators:', err);
+      }
+    );
+
     const unsubCategories = onSnapshot(
       collection(db, 'households', householdId, 'categories'),
       (snap) => {
+        const allCats = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Category, 'id'>),
+        }));
         setCategories(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<Category, 'id'>),
-          }))
+          allCats.filter((c) => c.scope !== 'personal' || c.createdByUid === user.uid)
         );
       },
       (err) =>
         handleListenerError(err, OperationType.LIST, `households/${householdId}/categories`)
     );
 
-    const unsubTx = onSnapshot(
+    const sharedTxMap = new Map<string, Transaction>();
+    const personalTxMap = new Map<string, Transaction>();
+    const publishMergedTransactions = () => {
+      const merged = new Map<string, Transaction>();
+      for (const [id, tx] of sharedTxMap) merged.set(id, tx);
+      for (const [id, tx] of personalTxMap) merged.set(id, tx);
+      const list = Array.from(merged.values()).sort((a, b) => b.date.localeCompare(a.date));
+      setTransactions(list);
+    };
+
+    const unsubSharedTx = onSnapshot(
       query(
         collection(db, 'households', householdId, 'transactions'),
-        orderBy('date', 'desc')
+        where('scope', '==', 'shared')
       ),
       (snap) => {
-        setTransactions(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<Transaction, 'id'>),
-          }))
-        );
+        sharedTxMap.clear();
+        for (const d of snap.docs) {
+          sharedTxMap.set(d.id, { id: d.id, ...(d.data() as Omit<Transaction, 'id'>) });
+        }
+        publishMergedTransactions();
       },
       (err) =>
         handleListenerError(err, OperationType.LIST, `households/${householdId}/transactions`)
     );
 
-    const unsubRec = onSnapshot(
-      collection(db, 'households', householdId, 'recurring'),
+    const unsubPersonalTx = onSnapshot(
+      query(
+        collection(db, 'households', householdId, 'transactions'),
+        where('createdByUid', '==', user.uid)
+      ),
       (snap) => {
-        setRecurring(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<RecurringObligation, 'id'>),
-          }))
-        );
+        personalTxMap.clear();
+        for (const d of snap.docs) {
+          personalTxMap.set(d.id, { id: d.id, ...(d.data() as Omit<Transaction, 'id'>) });
+        }
+        publishMergedTransactions();
+      },
+      (err) =>
+        handleListenerError(err, OperationType.LIST, `households/${householdId}/transactions`)
+    );
+
+    const sharedRecMap = new Map<string, RecurringObligation>();
+    const personalRecMap = new Map<string, RecurringObligation>();
+    const publishMergedRecurring = () => {
+      const merged = new Map<string, RecurringObligation>();
+      for (const [id, r] of sharedRecMap) merged.set(id, r);
+      for (const [id, r] of personalRecMap) merged.set(id, r);
+      setRecurring(Array.from(merged.values()));
+    };
+
+    const unsubSharedRec = onSnapshot(
+      query(
+        collection(db, 'households', householdId, 'recurring'),
+        where('scope', '==', 'shared')
+      ),
+      (snap) => {
+        sharedRecMap.clear();
+        for (const d of snap.docs) {
+          sharedRecMap.set(d.id, { id: d.id, ...(d.data() as Omit<RecurringObligation, 'id'>) });
+        }
+        publishMergedRecurring();
+      },
+      (err) =>
+        handleListenerError(err, OperationType.LIST, `households/${householdId}/recurring`)
+    );
+
+    const unsubPersonalRec = onSnapshot(
+      query(
+        collection(db, 'households', householdId, 'recurring'),
+        where('createdByUid', '==', user.uid)
+      ),
+      (snap) => {
+        personalRecMap.clear();
+        for (const d of snap.docs) {
+          personalRecMap.set(d.id, { id: d.id, ...(d.data() as Omit<RecurringObligation, 'id'>) });
+        }
+        publishMergedRecurring();
       },
       (err) =>
         handleListenerError(err, OperationType.LIST, `households/${householdId}/recurring`)
@@ -421,14 +702,17 @@ export default function App() {
     return () => {
       unsubHH();
       unsubMembers();
+      unsubCollaborators();
       unsubCategories();
-      unsubTx();
-      unsubRec();
+      unsubSharedTx();
+      unsubPersonalTx();
+      unsubSharedRec();
+      unsubPersonalRec();
       unsubNotifs();
       unsubPushSubs();
       setHouseholdPushSubscriptionsCache([]);
     };
-  }, [authReady, user, householdId, showNotification, presentBanner, showToast, userProfile?.notificationsEnabled]);
+  }, [authReady, user, householdId, showNotification, presentBanner, showToast, userProfile?.notificationsEnabled, userProfile?.knownHouseholdIds]);
 
   const unreadCount = useMemo(() => {
     if (!user) return 0;
@@ -444,19 +728,104 @@ export default function App() {
     const [yStr, mStr] = todayStr.split('-');
     return getMonthBounds(Number(yStr), Number(mStr) - 1);
   }, [todayStr]);
-  const currentYearStr = todayStr.slice(0, 4);
-  const catMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+
+  const effectiveMembers = useMemo<HouseholdMember[]>(() => {
+    const list: HouseholdMember[] = [...members];
+    const activeUids = new Set(members.map((m) => m.uid));
+    const activeEmails = new Set(
+      members.map((m) => (m.email || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const activeNames = new Set(
+      members.map((m) => m.displayName.trim().toLowerCase()).filter(Boolean)
+    );
+
+    for (const c of collaborators) {
+      const cEmail = (c.email || '').trim().toLowerCase();
+      const cName = c.displayName.trim().toLowerCase();
+      if (
+        (c.linkedUid && activeUids.has(c.linkedUid)) ||
+        (c.originalUid && activeUids.has(c.originalUid)) ||
+        (cEmail && activeEmails.has(cEmail)) ||
+        (cName && activeNames.has(cName))
+      ) {
+        continue;
+      }
+      const stableUid = c.originalUid || c.id;
+      if (activeUids.has(stableUid)) continue;
+      activeUids.add(stableUid);
+      if (cEmail) activeEmails.add(cEmail);
+      if (cName) activeNames.add(cName);
+      list.push({
+        uid: stableUid,
+        displayName: c.displayName,
+        ...(c.email ? { email: c.email } : {}),
+        ...(c.photoURL ? { photoURL: c.photoURL } : {}),
+        role: c.role || 'partner',
+        isRestoredPending: true,
+      });
+    }
+    return list;
+  }, [members, collaborators]);
+
+  // Continuously save a lightweight local safety snapshot so an external wipe can always be recovered in 1 tap
+  useEffect(() => {
+    if (!user || !household) return;
+    if (categories.length === 0 && transactions.length === 0 && recurring.length === 0) return;
+    const payload = buildGenericBackupPayload(
+      household,
+      categories,
+      transactions,
+      recurring,
+      effectiveMembers
+    );
+    saveAutoBackupSnapshot(user.uid, household.id, payload);
+  }, [user, household, categories, transactions, recurring, effectiveMembers]);
+
+  const repairedRef = useRef(false);
+  useEffect(() => {
+    if (!household || transactions.length === 0 || effectiveMembers.length === 0 || repairedRef.current) return;
+    repairedRef.current = true;
+    repairTransactionPayers(household.id, transactions, effectiveMembers).catch(() => {});
+  }, [household, transactions, effectiveMembers]);
+
+  const cleanedCatsRef = useRef(false);
+  useEffect(() => {
+    if (!household || !user || categories.length === 0 || cleanedCatsRef.current) return;
+    cleanedCatsRef.current = true;
+    cleanupDuplicateStarterCategories(
+      household.id,
+      user.uid,
+      categories,
+      transactions,
+      recurring
+    ).catch(() => {});
+  }, [household, user, categories, transactions, recurring]);
 
   const dashboardStats = useMemo(() => {
     const [yStr, mStr, dStr] = todayStr.split('-');
     const todayDate = new Date(Number(yStr), Number(mStr) - 1, Number(dStr));
 
-    const monthTxs = transactions.filter(
-      (t) => t.date >= currentMonthBounds.start && t.date <= currentMonthBounds.end
-    );
-    const monthSpent = monthTxs
-      .filter((t) => t.type === 'expense')
-      .reduce((s, t) => s + t.amount, 0);
+    let monthSpent = 0;
+    let sharedTotal = 0;
+    const partnerTotals = new Map<string, { name: string; amount: number }>();
+    for (const m of effectiveMembers) {
+      partnerTotals.set(m.uid, { name: m.displayName, amount: 0 });
+    }
+    for (const t of transactions) {
+      if (t.type !== 'expense') continue;
+      for (const p of getTransactionPayments(t, effectiveMembers)) {
+        if (p.date < currentMonthBounds.start || p.date > currentMonthBounds.end) continue;
+        monthSpent += p.amount;
+        if (t.scope === 'shared') {
+          sharedTotal += p.amount;
+          const prev = partnerTotals.get(p.paidByUid);
+          if (prev) prev.amount += p.amount;
+          else partnerTotals.set(p.paidByUid, { name: p.paidByName, amount: p.amount });
+        }
+      }
+    }
+    monthSpent = Math.round(monthSpent * 100) / 100;
+    sharedTotal = Math.round(sharedTotal * 100) / 100;
 
     const pace = getMonthPaceComparison(transactions, todayDate);
 
@@ -464,23 +833,6 @@ export default function App() {
       .filter((t) => t.type === 'savings' || t.type === 'fd')
       .reduce((s, t) => s + t.amount, 0);
 
-    const taxDeductibleYear = transactions
-      .filter((t) => t.isTaxDeductible && t.date.startsWith(currentYearStr))
-      .reduce((s, t) => s + t.amount, 0);
-
-    const sharedMonthExpenses = monthTxs.filter(
-      (t) => t.scope === 'shared' && t.type === 'expense'
-    );
-    const sharedTotal = sharedMonthExpenses.reduce((s, t) => s + t.amount, 0);
-    const partnerTotals = new Map<string, { name: string; amount: number }>();
-    for (const m of members) {
-      partnerTotals.set(m.uid, { name: m.displayName, amount: 0 });
-    }
-    for (const t of sharedMonthExpenses) {
-      const prev = partnerTotals.get(t.paidByUid);
-      if (prev) prev.amount += t.amount;
-      else partnerTotals.set(t.paidByUid, { name: t.paidByName, amount: t.amount });
-    }
     const partnerList = Array.from(partnerTotals.values()).sort((a, b) => b.amount - a.amount);
     const splitDiff =
       partnerList.length >= 2
@@ -488,38 +840,54 @@ export default function App() {
         : 0;
 
     const overdueRecurring = getOverdueRecurring(recurring, todayStr);
-    const remainingMonthOccs = projectRecurringInRange(
+    const rolling30End = toISODate(
+      new Date(Number(yStr), Number(mStr) - 1, Number(dStr) + 30)
+    );
+    const rollingWindowEnd = toISODate(
+      new Date(Number(yStr), Number(mStr) - 1, Number(dStr) + upcomingWindowDays)
+    );
+    const next30Occs = projectRecurringInRange(
       recurring,
       todayStr,
-      currentMonthBounds.end,
+      rolling30End,
       todayStr
     );
-    const upcomingMonthTotal = remainingMonthOccs.reduce((s, o) => s + o.amount, 0);
-    const dueSoon = remainingMonthOccs.filter((o) => o.daysUntilDue <= 3);
+    const upcomingWindowOccs = next30Occs.filter((o) => o.dueDate <= rollingWindowEnd);
+    const upcomingWindowTotal = upcomingWindowOccs.reduce((s, o) => s + o.amount, 0);
+    const dueSoon = next30Occs.filter((o) => o.daysUntilDue <= 5);
 
-    const eventBooks = categories.filter((c) => c.kind === 'event');
-    const eventTotals = eventBooks.map((book) => ({
+    const activeEventBooks = categories.filter(
+      (c) => isCategoryActive(c) && (c.kind === 'event' || getCategoryScope(c) === 'shared')
+    );
+    const closedEventBooksCount = categories.filter(
+      (c) => !isCategoryActive(c) && (c.kind === 'event' || getCategoryScope(c) === 'shared')
+    ).length;
+    const eventTotals = activeEventBooks.map((book) => ({
       book,
       total: transactions
         .filter((t) => t.categoryId === book.id)
         .reduce((s, t) => s + t.amount, 0),
     }));
 
+    const pendingBalances = getPendingBalancesSummary(transactions);
+
     return {
       monthSpent,
       pace,
       totalSavingsAndFds,
-      taxDeductibleYear,
       sharedTotal,
       partnerList,
       splitDiff,
       overdueRecurring,
-      remainingMonthOccs,
-      upcomingMonthTotal,
+      next30Occs,
+      upcomingWindowOccs,
+      upcomingWindowTotal,
       dueSoon,
       eventTotals,
+      closedEventBooksCount,
+      pendingBalances,
     };
-  }, [transactions, recurring, categories, members, todayStr, currentMonthBounds, currentYearStr]);
+  }, [transactions, recurring, categories, effectiveMembers, todayStr, currentMonthBounds, upcomingWindowDays]);
 
   const openNewTransaction = (opts?: {
     date?: string;
@@ -543,7 +911,7 @@ export default function App() {
     setTxModalOpen(true);
   };
 
-  if (!authReady) {
+  if (!authReady || (user && householdId && !household && householdLoading)) {
     return (
       <div className="min-h-screen bg-[#F8F9FA] dark:bg-[#0B1120] flex items-center justify-center">
         <div className="text-sm font-medium text-slate-500 dark:text-slate-400">
@@ -566,6 +934,7 @@ export default function App() {
             setPendingInviteCode('');
           }}
           onHouseholdReady={(id) => {
+            setHouseholdLoading(true);
             setHouseholdId(id);
             if (userProfile) {
               setUserProfile({ ...userProfile, activeHouseholdId: id });
@@ -622,15 +991,20 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen w-full bg-[#F8F9FA] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 pb-24 md:pb-12 overflow-x-clip">
+      <div className="min-h-screen w-full max-w-full bg-[#F8F9FA] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 pb-28 md:pb-12 overflow-x-clip">
         {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
         <header className="sticky top-0 z-30 pt-safe border-b border-slate-200/90 dark:border-slate-800/90 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md no-print">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 h-[52px] md:h-16 flex items-center justify-between gap-4 sm:gap-8">
             <button
               onClick={() => switchTab('overview')}
-              className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 text-left"
+              className="inline-flex items-baseline gap-1.5 whitespace-nowrap shrink-0 text-left"
             >
-              MoneyLedger
+              <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                MoneyLedger
+              </span>
+              <span className="text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">
+                v{APP_VERSION}
+              </span>
             </button>
 
             <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
@@ -656,10 +1030,23 @@ export default function App() {
               ))}
             </nav>
 
-            <div className="flex items-center shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic(8);
+                  setNudgeTarget(null);
+                  setNudgeModalOpen(true);
+                }}
+                className="min-h-[38px] min-w-[38px] md:min-h-[40px] md:min-w-[40px] flex items-center justify-center rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 active:scale-[0.97] transition-all shrink-0"
+                aria-label="Nudge Partner"
+                title="Nudge Partner"
+              >
+                <BellRing className="w-4 h-4" />
+              </button>
               <button
                 onClick={() => openNewTransaction()}
-                className="min-h-[38px] md:min-h-[40px] px-3.5 md:px-4 py-1.5 md:py-2 rounded-xl bg-teal-600 text-white text-xs sm:text-sm font-semibold hover:bg-teal-700 active:scale-[0.97] transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="hidden md:inline-flex min-h-[40px] px-4 py-2 rounded-xl bg-teal-600 text-white text-sm font-semibold hover:bg-teal-700 active:scale-[0.97] transition-all items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
                 Log Entry
@@ -730,6 +1117,42 @@ export default function App() {
             </div>
           )}
 
+          {/* App Update Banner */}
+          {updateAvailableVersion && updateAvailableVersion !== APP_VERSION && (
+            <div className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/80 dark:bg-teal-950/35 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-teal-950 dark:text-teal-100">
+                  Update v{updateAvailableVersion} is available
+                </p>
+                <p className="text-xs text-teal-800 dark:text-teal-300">
+                  Open Settings to Clear Cache &amp; Reload App for the latest changes.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => switchTab('settings')}
+                  className="min-h-[38px] px-3 rounded-xl border border-teal-300 dark:border-teal-800 text-xs font-medium text-teal-900 dark:text-teal-200 hover:bg-teal-100/60 dark:hover:bg-teal-900/40 whitespace-nowrap"
+                >
+                  Go to Settings
+                </button>
+                <button
+                  type="button"
+                  disabled={updatingApp}
+                  onClick={() => {
+                    setUpdatingApp(true);
+                    showToast('Updating app...');
+                    void clearCacheAndReloadApp({ markUpdated: true });
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 disabled:opacity-60 inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${updatingApp ? 'animate-spin' : ''}`} />
+                  {updatingApp ? 'Updating...' : 'Update Now'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Workspace Toolbar */}
           <div className="flex items-center justify-between gap-3 min-w-0 no-print">
             <div className="min-w-0">
@@ -737,7 +1160,7 @@ export default function App() {
                 {household.name}
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {members.length} {members.length === 1 ? 'member' : 'partners'} synced · INR
+                {effectiveMembers.length} {effectiveMembers.length === 1 ? 'member' : 'partners'} synced · INR
               </p>
             </div>
 
@@ -745,6 +1168,19 @@ export default function App() {
               <div className="hidden sm:block">
                 <PWAInstallButton variant="compact" />
               </div>
+
+              <button
+                onClick={togglePrivacyMode}
+                className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border transition-all active:scale-95 ${
+                  privacyMode
+                    ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+                aria-label="Toggle privacy mode"
+                title={privacyMode ? 'Show amounts' : 'Hide amounts'}
+              >
+                {privacyMode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
 
               <button
                 onClick={() => {
@@ -784,7 +1220,7 @@ export default function App() {
               >
                 {/* 1-Tap Lock-Screen Push Activation Banner */}
                 {(!isPushSubscribed || pushPermission !== 'granted') && (
-                  <div className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-gradient-to-r from-teal-50 to-emerald-50 dark:from-teal-950/40 dark:to-emerald-950/40 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm no-print">
+                  <div className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 no-print">
                     <div className="flex items-start gap-3 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0">
                         <Bell className="w-5 h-5" />
@@ -812,63 +1248,291 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Overdue or Gentle 3-Day Upcoming Obligation Reminder */}
-                {dashboardStats.overdueRecurring.length > 0 ? (
-                  <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/30 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="text-xs sm:text-sm text-rose-900 dark:text-rose-200">
-                      <strong>Overdue obligation:</strong>{' '}
-                      {dashboardStats.overdueRecurring[0].title} (
-                      <span className="font-mono font-semibold">
-                        {formatMoney(dashboardStats.overdueRecurring[0].amount, household.currency)}
-                      </span>
-                      ) was due {formatShortDate(dashboardStats.overdueRecurring[0].dueDate)}
-                      {dashboardStats.overdueRecurring.length > 1
-                        ? ` + ${dashboardStats.overdueRecurring.length - 1} more`
-                        : ''}
+                {/* Overdue Obligation Reminder */}
+                {dashboardStats.overdueRecurring.length > 0 && (
+                  <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/30 px-4 py-3.5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="text-xs sm:text-sm text-rose-900 dark:text-rose-200 min-w-0">
+                        <strong>Overdue obligation:</strong>{' '}
+                        {dashboardStats.overdueRecurring[0].title} (
+                        <span className="font-mono font-semibold">
+                          {formatDisplayMoney(dashboardStats.overdueRecurring[0].amount, household.currency, privacyMode)}
+                        </span>
+                        ) ·{' '}
+                        <span className="font-medium">
+                          {frequencyLabel(dashboardStats.overdueRecurring[0].frequency)}
+                        </span>{' '}
+                        · was due {formatShortDate(dashboardStats.overdueRecurring[0].dueDate)}
+                        {dashboardStats.overdueRecurring.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setOverdueExpanded((v) => !v)}
+                            className="ml-1.5 inline-flex items-center gap-0.5 font-semibold underline decoration-dotted underline-offset-2 text-rose-800 dark:text-rose-100 hover:text-rose-950 dark:hover:text-white"
+                          >
+                            {overdueExpanded
+                              ? 'Show less'
+                              : `+ ${dashboardStats.overdueRecurring.length - 1} more`}
+                            {overdueExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {dashboardStats.overdueRecurring.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => switchTab('recurring')}
+                            className="min-h-[38px] px-3 rounded-xl border border-rose-300 dark:border-rose-800 text-xs font-medium text-rose-900 dark:text-rose-200 hover:bg-rose-100/70 dark:hover:bg-rose-900/40 whitespace-nowrap"
+                          >
+                            View All
+                          </button>
+                        )}
+                        {!overdueExpanded && (
+                          <button
+                            onClick={() => handleQuickPayDue(dashboardStats.overdueRecurring[0].recurringId)}
+                            disabled={quickPayingId === dashboardStats.overdueRecurring[0].recurringId}
+                            className="min-h-[38px] px-3.5 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            {quickPayingId === dashboardStats.overdueRecurring[0].recurringId
+                              ? 'Logging...'
+                              : 'Mark Paid'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <button
-                      onClick={() => handleQuickPayDue(dashboardStats.overdueRecurring[0].recurringId)}
-                      disabled={quickPayingId === dashboardStats.overdueRecurring[0].recurringId}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      {quickPayingId === dashboardStats.overdueRecurring[0].recurringId
-                        ? 'Logging...'
-                        : 'Mark Paid'}
-                    </button>
+
+                    {overdueExpanded && dashboardStats.overdueRecurring.length > 1 && (
+                      <div className="pt-2 border-t border-rose-200/80 dark:border-rose-900/60 divide-y divide-rose-200/60 dark:divide-rose-900/40">
+                        {dashboardStats.overdueRecurring.map((occ) => (
+                          <div
+                            key={`overdue-exp-${occ.recurringId}-${occ.dueDate}`}
+                            className="py-2 flex items-center justify-between gap-2.5 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-rose-950 dark:text-rose-100 truncate">
+                                {occ.title}
+                              </p>
+                              <p className="text-[11px] text-rose-800/90 dark:text-rose-300/90 truncate">
+                                Due {formatShortDate(occ.dueDate)} · {frequencyLabel(occ.frequency)} · {occ.categoryName}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono font-bold text-rose-950 dark:text-rose-100">
+                                {formatDisplayMoney(occ.amount, household.currency, privacyMode)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickPayDue(occ.recurringId)}
+                                disabled={quickPayingId === occ.recurringId}
+                                className="min-h-[32px] px-2.5 rounded-lg bg-rose-600 text-white text-[11px] font-semibold hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {quickPayingId === occ.recurringId ? '...' : 'Mark Paid'}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  dashboardStats.dueSoon.length > 0 && (
-                    <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="text-xs sm:text-sm text-amber-900 dark:text-amber-200">
-                        <strong>Upcoming within 3 days:</strong>{' '}
+                )}
+
+                {/* Gentle 5-Day Upcoming Obligation Reminder */}
+                {dashboardStats.dueSoon.length > 0 && (
+                  <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3.5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="text-xs sm:text-sm text-amber-900 dark:text-amber-200 min-w-0">
+                        <strong>Upcoming within 5 days:</strong>{' '}
                         {dashboardStats.dueSoon[0].title} (
                         <span className="font-mono font-semibold">
-                          {formatMoney(dashboardStats.dueSoon[0].amount, household.currency)}
+                          {formatDisplayMoney(dashboardStats.dueSoon[0].amount, household.currency, privacyMode)}
                         </span>
-                        ) on {formatShortDate(dashboardStats.dueSoon[0].dueDate)}
-                        {dashboardStats.dueSoon.length > 1
-                          ? ` + ${dashboardStats.dueSoon.length - 1} more`
-                          : ''}
+                        ) ·{' '}
+                        <span className="font-medium">
+                          {frequencyLabel(dashboardStats.dueSoon[0].frequency)}
+                        </span>{' '}
+                        on {formatShortDate(dashboardStats.dueSoon[0].dueDate)}
+                        {dashboardStats.dueSoon.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setDueSoonExpanded((v) => !v)}
+                            className="ml-1.5 inline-flex items-center gap-0.5 font-semibold underline decoration-dotted underline-offset-2 text-amber-950 dark:text-amber-100 hover:text-amber-700 dark:hover:text-white"
+                          >
+                            {dueSoonExpanded
+                              ? 'Show less'
+                              : `+ ${dashboardStats.dueSoon.length - 1} more`}
+                            {dueSoonExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
                       </div>
-                      <button
-                        onClick={() => handleQuickPayDue(dashboardStats.dueSoon[0].recurringId)}
-                        disabled={quickPayingId === dashboardStats.dueSoon[0].recurringId}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
-                      >
-                        {quickPayingId === dashboardStats.dueSoon[0].recurringId
-                          ? 'Logging...'
-                          : 'Mark Paid'}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecurringScheduleWindow(5);
+                            switchTab('recurring');
+                          }}
+                          className="min-h-[38px] px-3 rounded-xl border border-amber-300 dark:border-amber-800 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 whitespace-nowrap"
+                        >
+                          View 5d Schedule →
+                        </button>
+                        {!dueSoonExpanded && (
+                          <button
+                            onClick={() => handleQuickPayDue(dashboardStats.dueSoon[0].recurringId)}
+                            disabled={quickPayingId === dashboardStats.dueSoon[0].recurringId}
+                            className="min-h-[38px] px-3.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            {quickPayingId === dashboardStats.dueSoon[0].recurringId
+                              ? 'Logging...'
+                              : 'Mark Paid'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )
+
+                    {dueSoonExpanded && dashboardStats.dueSoon.length > 1 && (
+                      <div className="pt-2 border-t border-amber-200/80 dark:border-amber-900/60 divide-y divide-amber-200/60 dark:divide-amber-900/40">
+                        {dashboardStats.dueSoon.map((occ) => (
+                          <div
+                            key={`duesoon-exp-${occ.recurringId}-${occ.dueDate}`}
+                            className="py-2 flex items-center justify-between gap-2.5 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-amber-950 dark:text-amber-100 truncate">
+                                {occ.title}
+                              </p>
+                              <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 truncate">
+                                {formatShortDate(occ.dueDate)} ·{' '}
+                                {occ.daysUntilDue === 0
+                                  ? 'Due today'
+                                  : occ.daysUntilDue === 1
+                                    ? 'Tomorrow'
+                                    : `In ${occ.daysUntilDue}d`}{' '}
+                                · {frequencyLabel(occ.frequency)} · {occ.categoryName}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono font-bold text-amber-950 dark:text-amber-100">
+                                {formatDisplayMoney(occ.amount, household.currency, privacyMode)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickPayDue(occ.recurringId)}
+                                disabled={quickPayingId === occ.recurringId}
+                                className="min-h-[32px] px-2.5 rounded-lg bg-amber-600 text-white text-[11px] font-semibold hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {quickPayingId === occ.recurringId ? '...' : 'Mark Paid'}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
+
+                {/* Pending Advance Balances Summary Bar (up to 3 items shown per line + toggle) */}
+                {dashboardStats.pendingBalances.count > 0 && (() => {
+                  const allPending = dashboardStats.pendingBalances.items;
+                  const visiblePending = pendingBalancesExpanded ? allPending : allPending.slice(0, 3);
+                  const hiddenCount = Math.max(0, allPending.length - 3);
+                  return (
+                    <div className="rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 text-xs sm:text-sm text-amber-950 dark:text-amber-100">
+                          <strong>Pending Advance Balances:</strong>{' '}
+                          <span className="font-mono font-bold">
+                            {formatDisplayMoney(dashboardStats.pendingBalances.pendingTotal, household.currency, privacyMode)}
+                          </span>{' '}
+                          remaining across {dashboardStats.pendingBalances.count}{' '}
+                          {dashboardStats.pendingBalances.count === 1 ? 'entry' : 'entries'}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLedgerPendingOnly(true);
+                            switchTab('ledger');
+                          }}
+                          className="text-xs font-semibold text-amber-900 dark:text-amber-200 hover:underline whitespace-nowrap"
+                        >
+                          Open in Ledger →
+                        </button>
+                      </div>
+
+                      <div className="divide-y divide-amber-200/70 dark:divide-amber-900/50">
+                        {visiblePending.map((tx) => {
+                          const rem = getTransactionBalance(tx);
+                          return (
+                            <div
+                              key={tx.id}
+                              className="py-2 flex items-center justify-between gap-2.5 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="font-semibold text-amber-950 dark:text-amber-100 truncate">
+                                  {tx.title}
+                                </p>
+                                <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 truncate">
+                                  {tx.categoryName}
+                                  {tx.balanceDueDate
+                                    ? ` · Due ${formatShortDate(tx.balanceDueDate)}`
+                                    : ''}
+                                  {tx.amount <= 0 ? ' · ₹0 advance' : ` · Paid ${formatDisplayMoney(tx.amount, household.currency, privacyMode)}`}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="font-mono font-bold text-amber-950 dark:text-amber-100">
+                                  {formatDisplayMoney(rem, household.currency, privacyMode)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditTransaction(tx)}
+                                  className="min-h-[32px] px-3 rounded-lg bg-amber-600 text-white text-[11px] font-semibold hover:bg-amber-700 active:scale-[0.98] transition-all whitespace-nowrap"
+                                >
+                                  Pay Balance
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {hiddenCount > 0 && (
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setPendingBalancesExpanded((v) => !v)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-amber-900 dark:text-amber-200 hover:underline"
+                          >
+                            {pendingBalancesExpanded ? (
+                              <>
+                                <ChevronUp className="w-3.5 h-3.5" />
+                                Show less
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="w-3.5 h-3.5" />
+                                Show {hiddenCount} more pending {hiddenCount === 1 ? 'entry' : 'entries'}
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 4-Column KPI Strip */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
                   <div className="min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5">
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">Spent This Month</p>
                     <p className="mt-1.5 text-lg sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white truncate">
-                      {formatMoney(dashboardStats.monthSpent, household.currency)}
+                      {formatDisplayMoney(dashboardStats.monthSpent, household.currency, privacyMode)}
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
                       {dashboardStats.pace.deltaPct !== null
@@ -884,13 +1548,13 @@ export default function App() {
                     className="min-w-0 text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 hover:border-teal-500 active:scale-[0.99] transition-all"
                   >
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      Upcoming Deductions
+                      Upcoming (Next {upcomingWindowDays}d)
                     </p>
                     <p className="mt-1.5 text-lg sm:text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 truncate">
-                      {formatMoney(dashboardStats.upcomingMonthTotal, household.currency)}
+                      {formatDisplayMoney(dashboardStats.upcomingWindowTotal, household.currency, privacyMode)}
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
-                      {dashboardStats.remainingMonthOccs.length} scheduled remaining
+                      {dashboardStats.upcomingWindowOccs.length} scheduled in next {upcomingWindowDays} days
                     </p>
                   </button>
 
@@ -899,7 +1563,7 @@ export default function App() {
                       Savings, MF &amp; FDs
                     </p>
                     <p className="mt-1.5 text-lg sm:text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 truncate">
-                      {formatMoney(dashboardStats.totalSavingsAndFds, household.currency)}
+                      {formatDisplayMoney(dashboardStats.totalSavingsAndFds, household.currency, privacyMode)}
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
                       Cumulative invested
@@ -917,101 +1581,150 @@ export default function App() {
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                       {dashboardStats.partnerList.length >= 2 && dashboardStats.splitDiff > 0
                         ? 'Shared Fair-Share Split'
-                        : 'Tax-Deductible YTD'}
+                        : 'Shared This Month'}
                     </p>
                     <p className="mt-1.5 text-lg sm:text-2xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400 truncate">
                       {dashboardStats.partnerList.length >= 2 && dashboardStats.splitDiff > 0
-                        ? formatMoney(dashboardStats.splitDiff, household.currency)
-                        : formatMoney(dashboardStats.taxDeductibleYear, household.currency)}
+                        ? formatDisplayMoney(dashboardStats.splitDiff, household.currency, privacyMode)
+                        : formatDisplayMoney(dashboardStats.sharedTotal, household.currency, privacyMode)}
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
                       {dashboardStats.partnerList.length >= 2 && dashboardStats.splitDiff > 0
                         ? `${dashboardStats.partnerList[1].name} → ${dashboardStats.partnerList[0].name}`
-                        : 'Ready for tax CSV export'}
+                        : 'Across shared entries'}
                     </p>
                   </button>
                 </div>
 
-                {/* Allocation Chart + Upcoming Date-wise Deductions */}
+                {/* Tabbed Analytics Charts + Upcoming Date-wise Deductions */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  <section className="lg:col-span-7 min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                          Spending, Recurring, Savings &amp; FDs Breakdown
-                        </h2>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Transparent category &amp; event totals across your household
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => switchTab('events')}
-                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap shrink-0 pt-0.5"
-                      >
-                        Open Books
-                      </button>
-                    </div>
-                    <CategoryAllocationChart
+                  <section className="lg:col-span-7 min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6">
+                    <HomepageAnalyticsHub
                       transactions={transactions}
                       categories={categories}
+                      members={effectiveMembers}
                       currency={household.currency}
+                      privacyMode={privacyMode}
+                      onSelectCategory={(catId) => {
+                        const matched = categories.find((c) => c.id === catId);
+                        if (matched) {
+                          setFocusedEventId(matched.id);
+                          switchTab('events');
+                        } else {
+                          switchTab('ledger');
+                        }
+                      }}
+                      onOpenBooks={() => switchTab('events')}
                     />
                   </section>
 
                   <section className="lg:col-span-5 min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
-                    <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2.5">
                       <div className="min-w-0">
                         <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                          Coming Up This Month
+                          Coming Up (Next {upcomingWindowDays} Days)
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Date-wise EMIs, insurance &amp; scheduled bills
+                          Rolling EMIs, SIPs, insurance &amp; scheduled bills
                         </p>
                       </div>
-                      <button
-                        onClick={() => switchTab('recurring')}
-                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap shrink-0 pt-0.5"
-                      >
-                        Manage
-                      </button>
-                    </div>
-
-                    {dashboardStats.remainingMonthOccs.length === 0 ? (
-                      <div className="py-10 text-center space-y-2">
-                        <p className="text-sm text-slate-500 dark:text-slate-400">
-                          No scheduled obligations left this month.
-                        </p>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                          {([10, 15, 30] as const).map((days) => (
+                            <button
+                              key={days}
+                              type="button"
+                              onClick={() => setUpcomingWindowDays(days)}
+                              className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                upcomingWindowDays === days
+                                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                              }`}
+                            >
+                              {days}d
+                            </button>
+                          ))}
+                        </div>
                         <button
                           onClick={() => switchTab('recurring')}
-                          className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline"
+                          className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap"
                         >
-                          Add monthly EMI, insurance, or annual tax
+                          Manage
                         </button>
+                      </div>
+                    </div>
+
+                    {dashboardStats.upcomingWindowOccs.length === 0 ? (
+                      <div className="py-10 text-center space-y-2">
+                        <p className="text-sm text-slate-500 dark:text-slate-400">
+                          {recurring.filter((r) => r.isActive).length === 0
+                            ? 'No active recurring rules scheduled yet.'
+                            : `No deductions due in the next ${upcomingWindowDays} days.`}
+                        </p>
+                        {upcomingWindowDays < 30 && dashboardStats.next30Occs.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setUpcomingWindowDays(30)}
+                            className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline"
+                          >
+                            Show {dashboardStats.next30Occs.length} due in next 30 days
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => switchTab('recurring')}
+                            className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline"
+                          >
+                            Add monthly SIP, loan EMI, insurance, or subscription
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {dashboardStats.remainingMonthOccs.slice(0, 5).map((occ) => (
+                        {dashboardStats.upcomingWindowOccs.slice(0, 6).map((occ) => (
                           <div
                             key={`${occ.recurringId}-${occ.dueDate}`}
-                            className="py-3 flex items-center justify-between gap-3"
+                            className="py-3 flex items-center justify-between gap-2.5"
                           >
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
                                 {occ.title}
                               </p>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                                 {formatShortDate(occ.dueDate)} ·{' '}
                                 {occ.daysUntilDue === 0
                                   ? 'Due today'
-                                  : `In ${occ.daysUntilDue}d`}{' '}
-                                · {occ.ownerName}
+                                  : occ.daysUntilDue === 1
+                                    ? 'Tomorrow'
+                                    : `In ${occ.daysUntilDue}d`}{' '}
+                                · {frequencyLabel(occ.frequency)} · {occ.categoryName}
                               </p>
                             </div>
-                            <span className="text-sm font-mono font-semibold text-amber-600 dark:text-amber-400 shrink-0">
-                              {formatMoney(occ.amount, household.currency)}
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-sm font-mono tabular-nums font-semibold text-amber-600 dark:text-amber-400">
+                                {formatDisplayMoney(occ.amount, household.currency, privacyMode)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={quickPayingId === occ.recurringId}
+                                onClick={() => handleQuickPayDue(occ.recurringId)}
+                                className="min-h-[32px] px-2.5 rounded-lg bg-teal-600 text-white text-[11px] font-semibold hover:bg-teal-700 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {quickPayingId === occ.recurringId ? '...' : 'Mark Paid'}
+                              </button>
+                            </div>
                           </div>
                         ))}
+                        {dashboardStats.upcomingWindowOccs.length > 6 && (
+                          <div className="pt-2.5 text-center">
+                            <button
+                              type="button"
+                              onClick={() => switchTab('recurring')}
+                              className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline"
+                            >
+                              View all {dashboardStats.upcomingWindowOccs.length} upcoming deductions →
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </section>
@@ -1023,25 +1736,59 @@ export default function App() {
                   recurring={recurring}
                   categories={categories}
                   currency={household.currency}
+                  privacyMode={privacyMode}
                   onAddOnDate={(dateStr) => openNewTransaction({ date: dateStr })}
                   onEditTx={openEditTransaction}
+                  onOpenMonthInLedger={(y, m0) => {
+                    const bounds = getMonthBounds(y, m0);
+                    setLedgerDateRange({ from: bounds.start, to: bounds.end });
+                    switchTab('ledger');
+                  }}
                 />
 
-                {/* Event Books Progress Strip + Recent Synced Feed */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  <section className="lg:col-span-5 min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
-                    <div className="flex items-center justify-between gap-3">
-                      <h2 className="text-base font-semibold text-slate-900 dark:text-white min-w-0 truncate">
-                        Active Event Books
+                {/* Active Event Books */}
+                <section className="w-full min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate">
+                        Active Events &amp; Shared Books
                       </h2>
+                      {dashboardStats.closedEventBooksCount > 0 && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Showing ongoing books · {dashboardStats.closedEventBooksCount} completed in Event Books
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        onClick={() => switchTab('ledger')}
+                        className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-teal-600 dark:hover:text-teal-400 hover:underline whitespace-nowrap"
+                      >
+                        Open Ledger
+                      </button>
                       <button
                         onClick={() => switchTab('events')}
-                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap shrink-0"
+                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap"
                       >
                         View All
                       </button>
                     </div>
-                    <div className="space-y-4 max-h-[380px] overflow-y-auto overscroll-contain pr-1">
+                  </div>
+                  {dashboardStats.eventTotals.length === 0 ? (
+                    <div className="py-6 text-center space-y-1.5">
+                      <p className="text-sm text-slate-500 dark:text-slate-400">
+                        No active shared events or books right now.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => switchTab('events')}
+                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline"
+                      >
+                        View all books (including completed) →
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                       {dashboardStats.eventTotals.map(({ book, total }) => {
                         const pct =
                           book.budgetLimit > 0
@@ -1054,10 +1801,10 @@ export default function App() {
                               setFocusedEventId(book.id);
                               switchTab('events');
                             }}
-                            className="w-full text-left space-y-1.5 group"
+                            className="w-full text-left rounded-xl border border-slate-100 dark:border-slate-800 p-3.5 space-y-2 hover:border-teal-500/60 transition-colors group"
                           >
-                            <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-2.5 min-w-0 pr-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
                                 <span
                                   className="w-7 h-7 rounded-lg flex items-center justify-center text-white shrink-0"
                                   style={{ backgroundColor: book.color }}
@@ -1068,8 +1815,8 @@ export default function App() {
                                   {book.name}
                                 </span>
                               </div>
-                              <span className="text-sm font-mono font-bold text-slate-900 dark:text-white shrink-0">
-                                {formatMoney(total, household.currency)}
+                              <span className="text-sm font-mono tabular-nums font-bold text-slate-900 dark:text-white shrink-0">
+                                {formatDisplayMoney(total, household.currency, privacyMode)}
                               </span>
                             </div>
                             {book.budgetLimit > 0 && (
@@ -1084,70 +1831,8 @@ export default function App() {
                         );
                       })}
                     </div>
-                  </section>
-
-                  <section className="lg:col-span-7 min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
-                    <div className="flex items-center justify-between gap-3">
-                      <h2 className="text-base font-semibold text-slate-900 dark:text-white min-w-0 truncate">
-                        Recent Synced Transactions
-                      </h2>
-                      <button
-                        onClick={() => switchTab('ledger')}
-                        className="text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline whitespace-nowrap shrink-0"
-                      >
-                        Search &amp; Export
-                      </button>
-                    </div>
-
-                    {transactions.length === 0 ? (
-                      <div className="py-10 text-center space-y-3">
-                        <p className="text-sm text-slate-500 dark:text-slate-400">
-                          Your shared ledger is ready. Log your first FD, mutual fund SIP, event, or daily expense.
-                        </p>
-                        <button
-                          onClick={() => openNewTransaction()}
-                          className="px-4 py-2 rounded-xl bg-teal-600 text-white text-xs font-medium hover:bg-teal-700"
-                        >
-                          Log First Entry
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {transactions.slice(0, 6).map((tx) => {
-                          const cat = catMap.get(tx.categoryId);
-                          return (
-                            <button
-                              key={tx.id}
-                              onClick={() => openEditTransaction(tx)}
-                              className="w-full py-3 flex items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 px-1 rounded-lg transition-colors"
-                            >
-                              <div className="flex items-center gap-3 flex-1 min-w-0 pr-2">
-                                <div
-                                  className="w-9 h-9 rounded-xl flex items-center justify-center text-white shrink-0"
-                                  style={{ backgroundColor: cat?.color || '#0D9488' }}
-                                >
-                                  <CategoryIcon icon={cat?.icon || 'tag'} className="w-4 h-4" />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                                    {tx.title}
-                                  </p>
-                                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                    {formatShortDate(tx.date)} · {tx.categoryName} · {tx.paidByName}
-                                  </p>
-                                </div>
-                              </div>
-                              <span className="text-sm font-mono font-semibold text-slate-900 dark:text-white shrink-0">
-                                {tx.type === 'income' ? '+' : ''}
-                                {formatMoney(tx.amount, household.currency)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </section>
-                </div>
+                  )}
+                </section>
               </motion.div>
             )}
 
@@ -1163,13 +1848,19 @@ export default function App() {
                 <EventBooksView
                   householdId={household.id}
                   currentUid={user.uid}
-                  currentName={currentName}
                   currency={household.currency}
+                  privacyMode={privacyMode}
                   categories={categories}
                   transactions={transactions}
-                  members={members}
+                  recurring={recurring}
+                  members={effectiveMembers}
                   initialCategoryId={focusedEventId}
                   onAddTxForCategory={(categoryId) => openNewTransaction({ categoryId })}
+                  onOpenNudge={(target) => {
+                    triggerHaptic(8);
+                    setNudgeTarget(target);
+                    setNudgeModalOpen(true);
+                  }}
                   onSettleUp={({ categoryId, categoryName, fromUid, toName, amount }) =>
                     openNewTransaction({
                       categoryId,
@@ -1203,9 +1894,13 @@ export default function App() {
                   household={household}
                   currentUid={user.uid}
                   currentName={currentName}
-                  members={members}
+                  privacyMode={privacyMode}
+                  members={effectiveMembers}
                   categories={categories}
                   recurring={recurring}
+                  transactions={transactions}
+                  initialScheduleWindow={recurringScheduleWindow}
+                  onScheduleWindowChange={setRecurringScheduleWindow}
                   onSuccessToast={showToast}
                 />
               </motion.div>
@@ -1224,9 +1919,15 @@ export default function App() {
                   householdId={household.id}
                   householdName={household.name}
                   currency={household.currency}
+                  privacyMode={privacyMode}
                   transactions={transactions}
                   categories={categories}
-                  members={members}
+                  recurring={recurring}
+                  members={effectiveMembers}
+                  initialPendingOnly={ledgerPendingOnly}
+                  onPendingFilterChange={setLedgerPendingOnly}
+                  initialDateRange={ledgerDateRange}
+                  onDateRangeChange={setLedgerDateRange}
                   onEditTx={openEditTransaction}
                   onRepeatTx={(tx) =>
                     openNewTransaction({
@@ -1240,7 +1941,6 @@ export default function App() {
                         type: tx.type,
                         scope: tx.scope,
                         notes: tx.notes,
-                        isTaxDeductible: tx.isTaxDeductible,
                       },
                     })
                   }
@@ -1262,6 +1962,8 @@ export default function App() {
                   household={household}
                   userProfile={userProfile}
                   members={members}
+                  collaborators={collaborators}
+                  effectiveMembers={effectiveMembers}
                   categories={categories}
                   transactions={transactions}
                   recurring={recurring}
@@ -1312,11 +2014,26 @@ export default function App() {
                     }
                   }}
                   onSuccessToast={showToast}
+                  updateAvailableVersion={updateAvailableVersion}
                 />
               </motion.div>
             )}
           </AnimatePresence>
         </main>
+
+        {/* Mobile Thumb-Zone Floating Log Entry Button (Bottom Right) */}
+        {!txModalOpen && !nudgeModalOpen && !notifOpen && (
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.92 }}
+            onClick={() => openNewTransaction()}
+            className="md:hidden fixed right-4 bottom-[calc(74px+env(safe-area-inset-bottom))] z-40 w-11 h-11 rounded-xl bg-teal-600 hover:bg-teal-700 text-white shadow-md shadow-teal-950/20 dark:shadow-black/40 flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-950 no-print"
+            aria-label="Log Entry"
+            title="Log Entry"
+          >
+            <Plus className="w-5 h-5 stroke-[2.5]" />
+          </motion.button>
+        )}
 
         {/* Native-Style Mobile Bottom Navigation Dock */}
         <nav
@@ -1367,12 +2084,28 @@ export default function App() {
           currentUid={user.uid}
           currentName={currentName}
           currency={household.currency}
-          members={members}
+          members={effectiveMembers}
           categories={categories}
+          recurring={recurring}
           editingTx={editingTx}
           prefill={txPrefill}
           defaultDate={defaultTxDate}
           defaultCategoryId={defaultTxCatId}
+          recentTransactions={transactions}
+          onSuccessToast={showToast}
+        />
+
+        <NudgePartnerModal
+          isOpen={nudgeModalOpen}
+          onClose={() => setNudgeModalOpen(false)}
+          householdId={household.id}
+          currentUid={user.uid}
+          currentName={currentName}
+          currency={household.currency}
+          members={effectiveMembers}
+          targetCategory={nudgeTarget}
+          overallSharedSpent={dashboardStats.sharedTotal}
+          overallSharedGap={dashboardStats.splitDiff}
           onSuccessToast={showToast}
         />
 

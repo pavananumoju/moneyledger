@@ -1,5 +1,6 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { useModalScrollLock } from '../hooks/useModalScrollLock';
 import {
   ArrowRight,
   Bell,
@@ -92,7 +93,7 @@ export const LiveNotificationBanner: React.FC<LiveNotificationBannerProps> = ({
 
                 {(banner.variant === 'nudge' || banner.variant === 'partner') && (
                   <div className="mt-2.5 flex items-center gap-2">
-                    {banner.variant === 'nudge' && (
+                    {banner.variant === 'nudge' && (Boolean(banner.categoryId) || (banner.amount && banner.amount > 0)) && (
                       <button
                         onClick={() => {
                           onLogShare(banner.categoryId, banner.amount);
@@ -175,12 +176,13 @@ export const NotificationSheet: React.FC<NotificationSheetProps> = ({
     }
   };
 
+  useModalScrollLock(isOpen);
+
   return (
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end md:items-start md:justify-end bg-black/40 md:bg-black/20 backdrop-blur-[2px] md:p-4 md:pt-16 overflow-hidden"
-          onTouchMove={(e) => e.stopPropagation()}
+          className="fixed inset-0 z-50 flex items-end md:items-start md:justify-end bg-black/40 md:bg-black/20 backdrop-blur-[2px] md:p-4 md:pt-16 overflow-hidden touch-none overscroll-none"
         >
           <div className="absolute inset-0" onClick={onClose} aria-hidden="true" />
           <motion.div
@@ -188,7 +190,8 @@ export const NotificationSheet: React.FC<NotificationSheetProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 36 }}
             transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-            className="relative w-full md:w-[400px] max-h-[82vh] flex flex-col rounded-t-3xl md:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden overscroll-contain"
+            className="relative w-full max-w-full md:w-[400px] max-h-[82dvh] flex flex-col rounded-t-3xl md:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden overscroll-none touch-pan-y"
+            onClick={(e) => e.stopPropagation()}
           >
             <div className="md:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto mt-3 shrink-0" />
 
@@ -230,7 +233,7 @@ export const NotificationSheet: React.FC<NotificationSheetProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-slate-100 dark:divide-slate-800 px-3 py-1">
+            <div className="flex-1 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain divide-y divide-slate-100 dark:divide-slate-800 px-3 py-1 touch-pan-y">
               {notifications.length === 0 ? (
                 <div className="py-12 px-4 text-center space-y-2">
                   <Bell className="w-7 h-7 text-slate-300 dark:text-slate-600 mx-auto" />

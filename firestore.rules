@@ -42,12 +42,13 @@ service cloud.firestore {
     // --- Validation Blueprints ---
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'currency', 'notificationsEnabled', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'activeHouseholdId', 'currency', 'notificationsEnabled', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'activeHouseholdId', 'knownHouseholdIds', 'currency', 'notificationsEnabled', 'updatedAt'])
         && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
         && (!('email' in data) || (data.email is string && data.email.size() <= 160))
         && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
         && (!('activeHouseholdId' in data) || (data.activeHouseholdId is string && data.activeHouseholdId.size() <= 128 && data.activeHouseholdId.matches('^[a-zA-Z0-9_\\-]*$')))
+        && (!('knownHouseholdIds' in data) || (data.knownHouseholdIds is list && data.knownHouseholdIds.size() <= 10 && (data.knownHouseholdIds.size() == 0 || (data.knownHouseholdIds[0] is string && data.knownHouseholdIds[0].size() <= 128))))
         && data.currency in ['INR', 'USD', 'EUR', 'GBP']
         && data.notificationsEnabled is bool
         && data.updatedAt is timestamp;
@@ -77,9 +78,10 @@ service cloud.firestore {
 
     function isValidMember(data) {
       return data.keys().hasAll(['uid', 'displayName', 'role', 'joinedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'role', 'inviteCodeUsed', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'inviteCodeUsed', 'joinedAt'])
         && data.uid is string && data.uid == request.auth.uid && data.uid.size() <= 128
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
         && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
         && data.role in ['owner', 'partner']
         && (!('inviteCodeUsed' in data) || (data.inviteCodeUsed is string && data.inviteCodeUsed.size() <= 12 && data.inviteCodeUsed.matches('^[A-Z0-9]*$')))
@@ -88,24 +90,46 @@ service cloud.firestore {
 
     function isValidCategory(data) {
       return data.keys().hasAll(['name', 'kind', 'color', 'icon', 'budgetLimit', 'splitRatio', 'isTaxDeductibleDefault', 'createdByUid', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'kind', 'color', 'icon', 'budgetLimit', 'splitRatio', 'isTaxDeductibleDefault', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'kind', 'scope', 'color', 'icon', 'budgetLimit', 'splitRatio', 'isTaxDeductibleDefault', 'isActive', 'createdByUid', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 50
         && data.kind in ['expense', 'event', 'recurring', 'savings', 'fd', 'income']
+        && (!('scope' in data) || data.scope in ['shared', 'personal'])
         && data.color is string && data.color.size() >= 4 && data.color.size() <= 9 && data.color.matches('^#[0-9a-fA-F]{3,8}$')
         && data.icon is string && data.icon.size() >= 1 && data.icon.size() <= 32
         && data.budgetLimit is number && data.budgetLimit >= 0 && data.budgetLimit <= 1000000000
         && data.splitRatio is number && data.splitRatio >= 0 && data.splitRatio <= 100
         && data.isTaxDeductibleDefault is bool
+        && (!('isActive' in data) || data.isActive is bool)
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 && data.createdByUid.matches('^[a-zA-Z0-9_\\-]+$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
+    function isValidPaymentEntry(p) {
+      return p is map
+        && p.keys().hasAll(['id', 'amount', 'date', 'paidByUid', 'paidByName'])
+        && p.keys().hasOnly(['id', 'amount', 'date', 'paidByUid', 'paidByName', 'label', 'note'])
+        && isValidId(p.id)
+        && p.amount is number && p.amount > 0 && p.amount <= 1000000000
+        && p.date is string && p.date.size() == 10 && p.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && isValidId(p.paidByUid)
+        && p.paidByName is string && p.paidByName.size() >= 1 && p.paidByName.size() <= 60
+        && (!('label' in p) || (p.label is string && p.label.size() <= 40))
+        && (!('note' in p) || (p.note is string && p.note.size() <= 200));
+    }
+
     function isValidTransaction(data) {
       return data.keys().hasAll(['title', 'amount', 'type', 'scope', 'categoryId', 'categoryName', 'date', 'paidByUid', 'paidByName', 'notes', 'isTaxDeductible', 'createdByUid', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'amount', 'type', 'scope', 'categoryId', 'categoryName', 'date', 'paidByUid', 'paidByName', 'notes', 'isTaxDeductible', 'recurringId', 'receiptSummary', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'amount', 'totalAmount', 'balanceDueDate', 'additionalAmount', 'additionalNote', 'tipAmount', 'tipNote', 'type', 'scope', 'categoryId', 'categoryName', 'date', 'paidByUid', 'paidByName', 'notes', 'isTaxDeductible', 'recurringId', 'receiptSummary', 'payments', 'createdByUid', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
-        && data.amount is number && data.amount > 0 && data.amount <= 1000000000
+        && data.amount is number && data.amount >= 0 && data.amount <= 1000000000
+        && (data.amount > 0 || ('totalAmount' in data && data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 1000000000))
+        && (!('totalAmount' in data) || (data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 1000000000))
+        && (!('balanceDueDate' in data) || (data.balanceDueDate is string && data.balanceDueDate.size() == 10 && data.balanceDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))
+        && (!('additionalAmount' in data) || (data.additionalAmount is number && data.additionalAmount >= 0 && data.additionalAmount <= 1000000000))
+        && (!('additionalNote' in data) || (data.additionalNote is string && data.additionalNote.size() <= 120))
+        && (!('tipAmount' in data) || (data.tipAmount is number && data.tipAmount >= 0 && data.tipAmount <= 1000000000))
+        && (!('tipNote' in data) || (data.tipNote is string && data.tipNote.size() <= 120))
         && data.type in ['expense', 'income', 'savings', 'fd']
         && data.scope in ['shared', 'personal']
         && isValidId(data.categoryId)
@@ -117,6 +141,7 @@ service cloud.firestore {
         && data.isTaxDeductible is bool
         && (!('recurringId' in data) || (data.recurringId is string && data.recurringId.size() <= 128))
         && (!('receiptSummary' in data) || (data.receiptSummary is string && data.receiptSummary.size() <= 300))
+        && (!('payments' in data) || (data.payments is list && data.payments.size() <= 12 && (data.payments.size() == 0 || isValidPaymentEntry(data.payments[0]))))
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -169,6 +194,20 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCollaborator(data) {
+      return data.keys().hasAll(['displayName', 'role', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['displayName', 'email', 'role', 'originalUid', 'photoURL', 'linkedUid', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.role in ['owner', 'partner']
+        && (!('originalUid' in data) || (data.originalUid is string && data.originalUid.size() <= 128))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('linkedUid' in data) || (data.linkedUid is string && data.linkedUid.size() <= 128))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Private User Profile (PII Isolation)
@@ -182,7 +221,7 @@ service cloud.firestore {
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'activeHouseholdId', 'currency', 'notificationsEnabled', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'activeHouseholdId', 'knownHouseholdIds', 'currency', 'notificationsEnabled', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -220,7 +259,8 @@ service cloud.firestore {
 
       // Members Subcollection
       match /members/{memberId} {
-        allow get: if isValidId(householdId) && isValidId(memberId) && isHouseholdMember(householdId);
+        allow get: if isVerifiedUser() && isValidId(householdId) && isValidId(memberId)
+          && (request.auth.uid == memberId || isHouseholdMember(householdId));
         allow list: if isHouseholdMember(householdId);
         allow create: if isVerifiedUser() && isValidId(householdId) && isValidId(memberId)
           && memberId == request.auth.uid
@@ -230,6 +270,7 @@ service cloud.firestore {
             (incoming().role == 'owner' && getAfter(/databases/$(database)/documents/households/$(householdId)).data.ownerId == request.auth.uid)
             || (incoming().role == 'partner'
                 && 'inviteCodeUsed' in incoming()
+                && isValidId(incoming().inviteCodeUsed)
                 && exists(/databases/$(database)/documents/householdInvites/$(incoming().inviteCodeUsed))
                 && get(/databases/$(database)/documents/householdInvites/$(incoming().inviteCodeUsed)).data.householdId == householdId)
           );
@@ -239,9 +280,27 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().role == existing().role
           && incoming().joinedAt == existing().joinedAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL']);
         allow delete: if isValidId(householdId) && isValidId(memberId)
           && (isHouseholdOwner(householdId) || request.auth.uid == memberId);
+      }
+
+      // Restored / Invited Collaborators Subcollection
+      match /collaborators/{collabId} {
+        allow get: if isValidId(householdId) && isValidId(collabId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(collabId) && isHouseholdMember(householdId)
+          && isValidCollaborator(incoming())
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(householdId) && isValidId(collabId) && isHouseholdMember(householdId)
+          && isValidCollaborator(incoming())
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'originalUid', 'photoURL', 'linkedUid', 'updatedAt']);
+        allow delete: if isValidId(householdId) && isValidId(collabId) && isHouseholdMember(householdId);
       }
 
       // Categories & Event Books Subcollection
@@ -254,48 +313,58 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(householdId) && isValidId(categoryId) && isHouseholdMember(householdId)
+          && (!('scope' in existing()) || existing().scope == 'shared' || existing().createdByUid == request.auth.uid)
           && isValidCategory(incoming())
           && incoming().createdByUid == existing().createdByUid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'kind', 'color', 'icon', 'budgetLimit', 'splitRatio', 'isTaxDeductibleDefault', 'updatedAt']);
-        allow delete: if isValidId(householdId) && isValidId(categoryId) && isHouseholdMember(householdId);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'kind', 'scope', 'color', 'icon', 'budgetLimit', 'splitRatio', 'isTaxDeductibleDefault', 'isActive', 'updatedAt']);
+        allow delete: if isValidId(householdId) && isValidId(categoryId) && isHouseholdMember(householdId)
+          && (!('scope' in existing()) || existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
       }
 
-      // Transactions Subcollection
+      // Transactions Subcollection (shared entries visible to household; personal entries restricted to creator)
       match /transactions/{txId} {
-        allow get: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId);
-        allow list: if isHouseholdMember(householdId);
+        allow get: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
+        allow list: if isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
         allow create: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId)
           && isValidTransaction(incoming())
           && incoming().createdByUid == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid)
           && isValidTransaction(incoming())
           && incoming().createdByUid == existing().createdByUid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'type', 'scope', 'categoryId', 'categoryName', 'date', 'paidByUid', 'paidByName', 'notes', 'isTaxDeductible', 'receiptSummary', 'updatedAt']);
-        allow delete: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'totalAmount', 'balanceDueDate', 'additionalAmount', 'additionalNote', 'tipAmount', 'tipNote', 'type', 'scope', 'categoryId', 'categoryName', 'date', 'paidByUid', 'paidByName', 'notes', 'isTaxDeductible', 'receiptSummary', 'payments', 'updatedAt']);
+        allow delete: if isValidId(householdId) && isValidId(txId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
       }
 
-      // Recurring Obligations Subcollection
+      // Recurring Obligations Subcollection (shared rules visible to household; personal rules restricted to creator)
       match /recurring/{recId} {
-        allow get: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId);
-        allow list: if isHouseholdMember(householdId);
+        allow get: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
+        allow list: if isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
         allow create: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId)
           && isValidRecurring(incoming())
           && incoming().createdByUid == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid)
           && isValidRecurring(incoming())
           && incoming().createdByUid == existing().createdByUid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'frequency', 'type', 'scope', 'categoryId', 'categoryName', 'nextDueDate', 'ownerUid', 'ownerName', 'isTaxDeductible', 'isActive', 'notes', 'updatedAt']);
-        allow delete: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId);
+        allow delete: if isValidId(householdId) && isValidId(recId) && isHouseholdMember(householdId)
+          && (existing().scope == 'shared' || existing().createdByUid == request.auth.uid);
       }
 
       // Notifications & Nudges Subcollection

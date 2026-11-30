@@ -304,13 +304,21 @@ export function usePushNotifications() {
         tag: options?.tag || `ml-local-${Date.now()}`,
         renotify: true,
         vibrate: options?.vibrate || [100, 50, 100],
-        data: options?.data,
+        data: { url: '/', ...(options?.data || {}) },
       };
 
       try {
         if ('serviceWorker' in navigator) {
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg) {
+          let reg = await navigator.serviceWorker.getRegistration();
+          if (!reg?.active) {
+            reg = await Promise.race([
+              navigator.serviceWorker.ready,
+              new Promise<undefined>((resolve) =>
+                window.setTimeout(() => resolve(undefined), 8000)
+              ),
+            ]);
+          }
+          if (reg?.active) {
             await reg.showNotification(title, payload);
             return;
           }

@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { useModalScrollLock } from '../hooks/useModalScrollLock';
 
 export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({
   variant = 'compact',
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const backdropRef = useRef<HTMLDivElement>(null);
+
+  useModalScrollLock(showIOSGuide, backdropRef);
 
   if (isInstalled) {
     return null;
@@ -41,12 +45,12 @@ export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({
 
         {showIOSGuide && (
           <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-hidden"
-            onTouchMove={(e) => e.stopPropagation()}
+            ref={backdropRef}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-hidden touch-none overscroll-none"
             onClick={() => setShowIOSGuide(false)}
           >
             <div
-              className="w-full max-w-sm max-h-[90vh] overflow-y-auto overscroll-contain rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl"
+              className="w-full max-w-full sm:max-w-sm max-h-[90dvh] overflow-y-auto overflow-x-hidden overscroll-contain rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl touch-pan-y"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between">

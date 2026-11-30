@@ -3,6 +3,7 @@ import jsQR from 'jsqr';
 import { Camera, ImageUp, RefreshCw, X } from 'lucide-react';
 import { extractInviteCodeFromScan } from '../utils/inviteQr';
 import { triggerHaptic } from '../utils/finance';
+import { useModalScrollLock } from '../hooks/useModalScrollLock';
 
 interface QRScannerModalProps {
   isOpen: boolean;
@@ -185,16 +186,17 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
     e.target.value = '';
   };
 
+  useModalScrollLock(isOpen);
+
   if (!isOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4 overflow-hidden"
-      onTouchMove={(e) => e.stopPropagation()}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4 overflow-hidden touch-none overscroll-none"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto overscroll-contain rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-2xl space-y-4"
+        className="w-full max-w-full sm:max-w-md max-h-[90dvh] overflow-y-auto overflow-x-hidden overscroll-contain rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-2xl space-y-4 touch-pan-y"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">

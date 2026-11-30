@@ -39,11 +39,63 @@
   scrollbar-width: none;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 html,
 body {
   overscroll-behavior-y: contain;
   overflow-x: clip;
   max-width: 100%;
+}
+
+body.modal-open {
+  overflow: hidden !important;
+  touch-action: none !important;
+  overscroll-behavior: none !important;
+}
+
+/* Force minimum 16px font-size on all mobile form controls to permanently prevent iOS Safari auto-zoom */
+@media screen and (max-width: 768px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+}
+
+/* Universal iOS safe modal styling classes */
+.ios-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  touch-action: none !important;
+  overscroll-behavior: none !important;
+  overflow: hidden !important;
+}
+
+.ios-modal-sheet {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+  touch-action: pan-y !important;
+}
+
+.ios-modal-content {
+  width: 100%;
+  max-width: 100%;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  overscroll-behavior-y: contain !important;
+  overscroll-behavior-x: none !important;
+  touch-action: pan-y !important;
+  -webkit-overflow-scrolling: touch;
 }
 
 @media print {

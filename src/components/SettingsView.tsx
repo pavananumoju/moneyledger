@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { signOut } from 'firebase/auth';
+import { useModalScrollLock } from '../hooks/useModalScrollLock';
 import {
   AlertTriangle,
   Bell,
@@ -7,7 +8,10 @@ import {
   Copy,
   Download,
   FileJson,
+  FileSpreadsheet,
+  History,
   LogOut,
+  Mail,
   Moon,
   QrCode,
   RefreshCw,
@@ -17,6 +21,7 @@ import {
   Sun,
   Upload,
   UserMinus,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -25,7 +30,9 @@ import {
   disconnectHouseholdMember,
   joinHouseholdByCode,
   leaveHousehold,
+  removeHouseholdCollaborator,
   restoreHouseholdBackup,
+  saveHouseholdCollaborator,
   updateHouseholdSettings,
   updateUserPreferences,
 } from '../services/householdService';
@@ -33,6 +40,7 @@ import type {
   Category,
   GenericFinanceBackup,
   Household,
+  HouseholdCollaborator,
   HouseholdMember,
   HouseholdPushSubscription,
   RecurringObligation,
@@ -42,9 +50,17 @@ import type {
 import {
   buildGenericBackupPayload,
   downloadBackupJSON,
+  loadAutoBackupSnapshot,
   parseGenericFinanceBackup,
 } from '../utils/backup';
+import {
+  buildTemplateBackupPayload,
+  downloadExcelWorkbook,
+  parseExcelFinanceBackup,
+} from '../utils/excelBackup';
 import { buildInviteUrl } from '../utils/inviteQr';
+import { clearCacheAndReloadApp } from '../utils/appUpdate';
+import { APP_VERSION } from '../version';
 import { InviteQRCode } from './InviteQRCode';
 import { PWAInstallButton } from './PWAInstallButton';
 import { QRScannerModal } from './QRScannerModal';
@@ -53,6 +69,8 @@ interface SettingsViewProps {
   household: Household;
   userProfile: UserProfile;
   members: HouseholdMember[];
+  collaborators?: HouseholdCollaborator[];
+  effectiveMembers?: HouseholdMember[];
   categories: Category[];
   transactions: Transaction[];
   recurring: RecurringObligation[];
@@ -81,12 +99,15 @@ interface SettingsViewProps {
   onTestNotification: () => void;
   onSwitchHousehold: (id: string) => void;
   onSuccessToast: (msg: string) => void;
+  updateAvailableVersion?: string | null;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   household,
   userProfile,
   members,
+  collaborators = [],
+  effectiveMembers,
   categories,
   transactions,
   recurring,
@@ -110,6 +131,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTestNotification,
   onSwitchHousehold,
   onSuccessToast,
+  updateAvailableVersion = null,
 }) => {
   const [hhName, setHhName] = useState(household.name);
   const [saving, setSaving] = useState(false);
@@ -136,6 +158,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmDisconnectUid, setConfirmDisconnectUid] = useState<string | null>(null);
   const [disconnectingUid, setDisconnectingUid] = useState<string | null>(null);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
+  const [showAddCollab, setShowAddCollab] = useState(false);
+  const [editingCollab, setEditingCollab] = useState<HouseholdCollaborator | null>(null);
+  const [collabNameInput, setCollabNameInput] = useState('');
+  const [collabEmailInput, setCollabEmailInput] = useState('');
+  const [savingCollab, setSavingCollab] = useState(false);
+  const [removingCollabId, setRemovingCollabId] = useState<string | null>(null);
+
+  const qrPanelRef = useRef<HTMLDivElement | null>(null);
+  const addCollabFormRef = useRef<HTMLFormElement | null>(null);
+  const pendingBackupRef = useRef<HTMLDivElement | null>(null);
+  const restoreErrorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showQrPanel) return;
+    const t = window.setTimeout(() => {
+      qrPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [showQrPanel]);
+
+  useEffect(() => {
+    if (!showAddCollab) return;
+    const t = window.setTimeout(() => {
+      addCollabFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [showAddCollab, editingCollab]);
+
+  useEffect(() => {
+    if (!pendingBackup) return;
+    const t = window.setTimeout(() => {
+      pendingBackupRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [pendingBackup]);
+
+  useEffect(() => {
+    if (!restoreError) return;
+    const t = window.setTimeout(() => {
+      restoreErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [restoreError]);
+
+  const allExportMembers = effectiveMembers && effectiveMembers.length > 0 ? effectiveMembers : members;
+  const autoSnapshot = loadAutoBackupSnapshot(userProfile.uid);
+
+  const pendingCollaborators = collaborators.filter((c) => {
+    const activeUids = new Set(members.map((m) => m.uid));
+    const activeEmails = new Set(members.map((m) => (m.email || '').trim().toLowerCase()).filter(Boolean));
+    const activeNames = new Set(members.map((m) => m.displayName.trim().toLowerCase()).filter(Boolean));
+    const cEmail = (c.email || '').trim().toLowerCase();
+    const cName = c.displayName.trim().toLowerCase();
+    return !(
+      (c.linkedUid && activeUids.has(c.linkedUid)) ||
+      (c.originalUid && activeUids.has(c.originalUid)) ||
+      (cEmail && activeEmails.has(cEmail)) ||
+      (cName && activeNames.has(cName))
+    );
+  });
 
   const handleSaveHousehold = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -203,43 +285,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleClearCacheAndReload = async () => {
     setClearingCache(true);
     onSuccessToast('Clearing cache and reloading app...');
-
-    try {
-      // Delete CacheStorage (Workbox precache & runtime bundles)
-      if (typeof window !== 'undefined' && 'caches' in window) {
-        const cacheNames = await caches.keys();
-        await Promise.all(cacheNames.map((name) => caches.delete(name)));
-      }
-
-      // Unregister Service Workers so the fresh build activates immediately
-      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        const registrations = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(registrations.map((reg) => reg.unregister()));
-      }
-
-      // Clear non-critical sessionStorage
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.clear();
-      }
-
-      // Clear any non-essential cookies
-      if (typeof document !== 'undefined' && document.cookie) {
-        const cookies = document.cookie.split(';');
-        for (const cookie of cookies) {
-          const eqPos = cookie.indexOf('=');
-          const name = eqPos > -1 ? cookie.substr(0, eqPos).trim() : cookie.trim();
-          document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`;
-        }
-      }
-    } catch (err) {
-      console.warn('Error clearing cache:', err);
-    }
-
-    // Force hard reload bypassing browser cache with fresh timestamp
-    setTimeout(() => {
-      const cleanUrl = window.location.origin + window.location.pathname;
-      window.location.replace(`${cleanUrl}?v=${Date.now()}`);
-    }, 350);
+    await clearCacheAndReloadApp({
+      markUpdated: Boolean(updateAvailableVersion && updateAvailableVersion !== APP_VERSION),
+    });
   };
 
   const [reRegistering, setReRegistering] = useState(false);
@@ -350,6 +398,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  useModalScrollLock(shareOpen);
+
   const handleJoinAnother = async (e: React.FormEvent) => {
     e.preventDefault();
     await connectByInviteCode(joinCode);
@@ -365,7 +415,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       household,
       categories,
       transactions,
-      recurring
+      recurring,
+      allExportMembers
     );
     const slug = household.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'moneyledger';
     const stamp = new Date().toISOString().slice(0, 10);
@@ -373,14 +424,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onSuccessToast('Portable JSON backup downloaded');
   };
 
+  const handleDownloadExcel = () => {
+    const payload = buildGenericBackupPayload(
+      household,
+      categories,
+      transactions,
+      recurring,
+      allExportMembers
+    );
+    const slug = household.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'moneyledger';
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadExcelWorkbook(payload, `${slug}-ledger-${stamp}.xlsx`);
+    onSuccessToast('Excel workbook (.xlsx) downloaded for bulk editing');
+  };
+
+  const handleDownloadExcelTemplate = () => {
+    const payload = buildTemplateBackupPayload(
+      household.name,
+      userProfile.displayName,
+      userProfile.email
+    );
+    downloadExcelWorkbook(payload, 'moneyledger-bulk-template.xlsx');
+    onSuccessToast('Blank Excel template downloaded');
+  };
+
   const handlePickBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setRestoreError(null);
     try {
-      const text = await file.text();
-      const parsed = parseGenericFinanceBackup(text);
-      setPendingBackup({ filename: file.name, data: parsed });
+      const lowerName = file.name.toLowerCase();
+      if (
+        lowerName.endsWith('.xlsx') ||
+        lowerName.endsWith('.xls') ||
+        lowerName.endsWith('.csv')
+      ) {
+        const buffer = await file.arrayBuffer();
+        const parsed = parseExcelFinanceBackup(buffer, file.name);
+        setPendingBackup({ filename: file.name, data: parsed });
+      } else {
+        const text = await file.text();
+        const parsed = parseGenericFinanceBackup(text);
+        setPendingBackup({ filename: file.name, data: parsed });
+      }
       setRestoreMode('merge');
     } catch (err) {
       setPendingBackup(null);
@@ -388,6 +474,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } finally {
       if (restoreInputRef.current) restoreInputRef.current.value = '';
     }
+  };
+
+  const handlePreviewAutoSnapshot = () => {
+    if (!autoSnapshot) return;
+    setRestoreError(null);
+    setPendingBackup({
+      filename: `Auto-Backup (${new Date(autoSnapshot.savedAt).toLocaleString()})`,
+      data: autoSnapshot.backup,
+    });
+    setRestoreMode('merge');
   };
 
   const handleConfirmRestore = async () => {
@@ -404,16 +500,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         transactions,
         recurring,
         pendingBackup.data,
-        restoreMode
+        restoreMode,
+        collaborators
       );
       setPendingBackup(null);
-      onSuccessToast(
-        `Restored ${result.transactionsAdded} entries, ${result.recurringAdded} rules, ${result.categoriesAdded} books`
-      );
+      const parts: string[] = [];
+      if (result.transactionsAdded > 0) parts.push(`${result.transactionsAdded} entries`);
+      if (result.recurringAdded > 0) parts.push(`${result.recurringAdded} rules`);
+      if (result.categoriesAdded > 0) parts.push(`${result.categoriesAdded} books`);
+      if (result.collaboratorsAdded > 0) {
+        parts.push(`${result.collaboratorsAdded} collaborator${result.collaboratorsAdded === 1 ? '' : 's'}`);
+      }
+      const summary =
+        parts.length > 0
+          ? `Restored ${parts.join(', ')}${result.duplicatesSkipped > 0 ? ` (${result.duplicatesSkipped} existing skipped)` : ''}`
+          : result.duplicatesSkipped > 0
+            ? `All ${result.duplicatesSkipped} items from backup are already present`
+            : 'Backup processed';
+      onSuccessToast(summary);
     } catch (err) {
       setRestoreError(err instanceof Error ? err.message : 'Failed to restore backup.');
     } finally {
       setRestoring(false);
+    }
+  };
+
+  const handleSaveCollaborator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!auth.currentUser || !collabNameInput.trim()) return;
+    setSavingCollab(true);
+    try {
+      await saveHouseholdCollaborator(household.id, auth.currentUser.uid, {
+        existingCollab: editingCollab,
+        displayName: collabNameInput,
+        email: collabEmailInput,
+        role: editingCollab?.role || 'partner',
+      });
+      onSuccessToast(
+        editingCollab ? 'Collaborator details updated' : 'Collaborator added — share invite code to connect'
+      );
+      setShowAddCollab(false);
+      setEditingCollab(null);
+      setCollabNameInput('');
+      setCollabEmailInput('');
+    } catch {
+      onSuccessToast('Could not save collaborator details right now');
+    } finally {
+      setSavingCollab(false);
+    }
+  };
+
+  const handleRemoveCollaborator = async (collab: HouseholdCollaborator) => {
+    setRemovingCollabId(collab.id);
+    try {
+      await removeHouseholdCollaborator(household.id, collab.id);
+      onSuccessToast(`Removed ${collab.displayName} from pending collaborators`);
+    } catch {
+      onSuccessToast('Unable to remove collaborator right now');
+    } finally {
+      setRemovingCollabId(null);
     }
   };
 
@@ -501,7 +646,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {showQrPanel && (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 p-5">
+          <div
+            ref={qrPanelRef}
+            className="scroll-mt-20 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 p-5"
+          >
             <InviteQRCode
               inviteCode={household.inviteCode}
               householdName={household.name}
@@ -510,14 +658,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Connected Household Members ({members.length})
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Connected Household Members ({members.length} synced
+              {pendingCollaborators.length > 0 ? ` · ${pendingCollaborators.length} awaiting invite` : ''})
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingCollab(null);
+                setCollabNameInput('');
+                setCollabEmailInput('');
+                setShowAddCollab((prev) => !prev);
+              }}
+              className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline inline-flex items-center gap-1"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              {showAddCollab && !editingCollab ? 'Close' : 'Add Partner by Email'}
+            </button>
+          </div>
           {disconnectError && (
             <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
               {disconnectError}
             </div>
           )}
+
+          {showAddCollab && (
+            <form
+              ref={addCollabFormRef}
+              onSubmit={handleSaveCollaborator}
+              className="scroll-mt-20 rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/50 dark:bg-teal-950/25 p-3.5 space-y-3"
+            >
+              <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                {editingCollab ? `Update Collaborator (${editingCollab.displayName})` : 'Add or Track Collaborator by Email'}
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  maxLength={60}
+                  value={collabNameInput}
+                  onChange={(e) => setCollabNameInput(e.target.value)}
+                  placeholder="Collaborator name (e.g. Madhuri Kasoju)"
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 text-xs text-slate-900 dark:text-white"
+                />
+                <input
+                  type="email"
+                  maxLength={160}
+                  value={collabEmailInput}
+                  onChange={(e) => setCollabEmailInput(e.target.value)}
+                  placeholder="Partner Gmail / email (optional)"
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={savingCollab || !collabNameInput.trim()}
+                  className="min-h-[36px] px-3.5 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 disabled:opacity-60"
+                >
+                  {savingCollab ? 'Saving...' : editingCollab ? 'Save Collaborator' : 'Save Partner'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAddCollab(false);
+                    setEditingCollab(null);
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="flex flex-col gap-2.5">
             {members.map((m) => {
               const isOwner = household.ownerId === userProfile.uid;
@@ -550,8 +765,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           {m.displayName}
                           {isSelf ? ' (You)' : ''}
                         </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 capitalize">
-                          {m.role}
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          <span className="capitalize">{m.role}</span>
+                          {m.email ? ` · ${m.email}` : ''}
+                          {' · '}
+                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">Synced</span>
                         </p>
                       </div>
                     </div>
@@ -605,6 +823,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               );
             })}
+
+            {pendingCollaborators.map((collab) => {
+              const mailtoHref = collab.email
+                ? `mailto:${encodeURIComponent(collab.email)}?subject=${encodeURIComponent(
+                    `Join "${household.name}" on MoneyLedger`
+                  )}&body=${encodeURIComponent(
+                    `Hi ${collab.displayName},\n\nAll our shared entries in "${household.name}" are ready for you.\n\nTap this link or enter invite code ${household.inviteCode} after signing in with ${collab.email} to auto-sync:\n${appUrl}`
+                  )}`
+                : null;
+              return (
+                <div
+                  key={collab.id}
+                  className="w-full rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/20 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-full bg-amber-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                      {collab.displayName.slice(0, 1).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {collab.displayName}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                        {collab.email ? `${collab.email} · ` : ''}
+                        <span className="text-amber-700 dark:text-amber-300 font-medium">
+                          Not connected yet · Shared entries auto-link on join
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {mailtoHref ? (
+                      <a
+                        href={mailtoHref}
+                        className="min-h-[34px] px-3 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        Invite via Email
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShareOpen(true)}
+                        className="min-h-[34px] px-3 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Invite
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCollab(collab);
+                        setCollabNameInput(collab.displayName);
+                        setCollabEmailInput(collab.email || '');
+                        setShowAddCollab(true);
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                    >
+                      {collab.email ? 'Edit Email' : '+ Add Email'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={removingCollabId === collab.id}
+                      onClick={() => handleRemoveCollaborator(collab)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 text-xs font-medium hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {removingCollabId === collab.id ? '...' : 'Remove'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
@@ -649,9 +941,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {/* Notifications, Theme & App Install */}
         <section className="min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-5">
-          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-            Device &amp; Alerts
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Device &amp; Alerts
+            </h3>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+              v{APP_VERSION}
+            </span>
+          </div>
 
           <div className="flex items-center justify-between gap-3 py-2 border-b border-slate-100 dark:border-slate-800">
             <div className="min-w-0">
@@ -804,6 +1101,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="space-y-2.5 pt-1">
             <PWAInstallButton variant="full" />
 
+            {updateAvailableVersion && updateAvailableVersion !== APP_VERSION && (
+              <div className="rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/80 dark:bg-teal-950/40 p-3 text-xs text-teal-900 dark:text-teal-200">
+                Update <strong className="font-mono">v{updateAvailableVersion}</strong> is available — tap{' '}
+                <strong>Clear Cache &amp; Reload App</strong> below to load the latest changes.
+              </div>
+            )}
+
             <button
               type="button"
               disabled={clearingCache}
@@ -826,58 +1130,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
       </div>
 
-      {/* Portable JSON Backup & Restore */}
+      {/* Portable Excel & JSON Backup & Bulk Restore */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-4">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-              <FileJson className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-              Portable Backup &amp; Restore (Generic JSON)
+              <FileSpreadsheet className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              Excel Bulk Edit, Backup &amp; Restore (.xlsx / .json)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Download all books, transactions, and recurring rules in a clean open JSON schema that any app can import—or restore a backup anytime.
+              Export to Excel (.xlsx) to bulk-edit 20+ rows, collaborators &amp; emails at once, or restore from JSON / FinTrack / Excel. Shared entries auto-map to collaborators by email.
             </p>
             <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-1.5">
-              {categories.length} books · {transactions.length} transactions · {recurring.length} recurring rules
+              {categories.length} books · {transactions.length} transactions · {recurring.length} recurring rules · {allExportMembers.length} collaborator{allExportMembers.length === 1 ? '' : 's'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".json,.xlsx,.xls,.csv,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
+            onChange={handlePickBackupFile}
+            className="hidden"
+          />
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
             <button
               type="button"
-              onClick={handleDownloadBackup}
-              className="min-h-[42px] px-4 rounded-xl bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              onClick={handleDownloadExcel}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 transition-colors inline-flex items-center justify-center gap-2 text-center shadow-sm"
             >
-              <Download className="w-3.5 h-3.5" />
-              Download Backup (.json)
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Export Excel (.xlsx)</span>
             </button>
 
-            <input
-              ref={restoreInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={handlePickBackupFile}
-              className="hidden"
-            />
             <button
               type="button"
               onClick={() => restoreInputRef.current?.click()}
-              className="min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-800 border border-slate-900 dark:border-slate-700 text-white text-xs font-semibold hover:opacity-90 transition-colors inline-flex items-center justify-center gap-2 text-center shadow-sm"
             >
-              <Upload className="w-3.5 h-3.5" />
-              Restore from JSON
+              <Upload className="w-4 h-4 shrink-0" />
+              <span>Import Excel / JSON</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadBackup}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 text-center"
+            >
+              <FileJson className="w-4 h-4 shrink-0 text-teal-600 dark:text-teal-400" />
+              <span>Backup (.json)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadExcelTemplate}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2 text-center"
+            >
+              <Download className="w-4 h-4 shrink-0 text-slate-500" />
+              <span>Blank Template</span>
             </button>
           </div>
         </div>
 
+        {autoSnapshot && !pendingBackup && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <History className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                  Auto-Saved Recovery Snapshot Available
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  Saved {new Date(autoSnapshot.savedAt).toLocaleString()} ·{' '}
+                  {autoSnapshot.backup.categories.length} books ·{' '}
+                  {autoSnapshot.backup.transactions.length} entries ·{' '}
+                  {autoSnapshot.backup.members?.length || autoSnapshot.memberCount} collaborator(s)
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handlePreviewAutoSnapshot}
+              className="min-h-[36px] px-3.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 text-xs font-semibold hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap shrink-0"
+            >
+              Load Saved Snapshot
+            </button>
+          </div>
+        )}
+
         {restoreError && (
-          <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
+          <div
+            ref={restoreErrorRef}
+            className="scroll-mt-20 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+          >
             {restoreError}
           </div>
         )}
 
         {pendingBackup && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 space-y-3.5">
+          <div
+            ref={pendingBackupRef}
+            className="scroll-mt-20 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 space-y-3.5"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-xs font-semibold text-slate-900 dark:text-white">
@@ -888,7 +1243,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {pendingBackup.data.categories.length} books ·{' '}
                   {pendingBackup.data.transactions.length} transactions ·{' '}
                   {pendingBackup.data.recurring.length} recurring rules
+                  {pendingBackup.data.members && pendingBackup.data.members.length > 0
+                    ? ` · ${pendingBackup.data.members.length} collaborator(s)`
+                    : ''}
                 </p>
+                {pendingBackup.data.members && pendingBackup.data.members.length > 0 && (
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-1.5 space-y-0.5">
+                    <p className="font-medium">Collaborators:</p>
+                    <ul className="space-y-0.5">
+                      {pendingBackup.data.members.map((m, idx) => (
+                        <li key={m.uid || m.email || `${m.displayName}-${idx}`} className="flex flex-wrap items-center gap-x-1.5">
+                          <span className="font-semibold text-slate-900 dark:text-white">{m.displayName}</span>
+                          {m.email && (
+                            <span className="text-slate-500 dark:text-slate-400 break-all">({m.email})</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {pendingBackup.data.sourceApp === 'FinTrack' && (
+                  <p className="text-[11px] text-teal-700 dark:text-teal-300 mt-1 font-medium">
+                    FinTrack entries will be imported as Individual (private to your account, not shared with partner).
+                  </p>
+                )}
               </div>
             </div>
 
@@ -919,8 +1297,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               {restoreMode === 'merge'
-                ? 'Adds backup transactions and rules while matching existing categories by name.'
-                : 'Deletes all current books, transactions, and recurring rules in this household before restoring from the file.'}
+                ? 'Adds imported transactions, rules, books, and collaborators while skipping exact duplicates.'
+                : 'Deletes all current books, transactions, recurring rules, and pending collaborators before restoring from the file.'}
             </p>
 
             <div className="flex items-center gap-2.5">
@@ -997,12 +1375,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Share Options Sheet */}
       {shareOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm sm:p-4 overflow-hidden"
-          onTouchMove={(e) => e.stopPropagation()}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm sm:p-4 overflow-hidden touch-none overscroll-none"
           onClick={() => setShareOpen(false)}
         >
           <div
-            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto overscroll-contain"
+            className="w-full max-w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3">
