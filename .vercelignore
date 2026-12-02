@@ -1,0 +1,13 @@
+node_modules
+dist
+build
+.git
+.env
+.env.*
+.vercel
+.agents
+.aistudio
+.antigravity
+.vscode
+public/assets/aistudio
+package-lock.json
