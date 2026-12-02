@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import webPush, { type PushSubscription } from 'web-push';
+import * as webPush from 'web-push';
+import type { PushSubscription } from 'web-push';
 
 export interface VercelReq {
   method?: string;
