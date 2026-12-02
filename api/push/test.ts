@@ -8,7 +8,7 @@ import {
   type VercelReq,
   type VercelRes,
   webPush,
-} from '../_lib/pushServer';
+} from '../_lib/pushServer.js';
 
 export default async function handler(req: VercelReq, res: VercelRes) {
   if (!allowMethod(req, res, 'POST')) return;

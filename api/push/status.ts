@@ -6,7 +6,7 @@ import {
   loadWarmSubscriptions,
   type VercelReq,
   type VercelRes,
-} from '../_lib/pushServer';
+} from '../_lib/pushServer.js';
 
 export default async function handler(req: VercelReq, res: VercelRes) {
   if (!allowMethod(req, res, 'GET')) return;

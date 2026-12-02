@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { allowMethod, type VercelReq, type VercelRes } from './_lib/pushServer';
+import { allowMethod, type VercelReq, type VercelRes } from './_lib/pushServer.js';
 
 export default function handler(req: VercelReq, res: VercelRes) {
   if (!allowMethod(req, res, 'GET')) return;
