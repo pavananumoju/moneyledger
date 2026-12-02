@@ -6,7 +6,13 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const isVercelBuild = process.env.VERCEL === '1' || process.env.VITE_IS_VERCEL === '1';
+  const appTitle = isVercelBuild ? 'MoneyLedger*' : 'MoneyLedger';
+
   return {
+    define: {
+      __APP_TITLE__: JSON.stringify(appTitle),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -15,8 +21,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'MoneyLedger',
-          short_name: 'MoneyLedger',
+          name: appTitle,
+          short_name: appTitle,
           description: 'Collaborative personal, couple, and family finance tracker with real-time sync, event books, and recurring cashflow projections.',
           theme_color: '#0D9488',
           background_color: '#F8F9FA',
@@ -98,6 +104,16 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      {
+        name: 'vercel-brand-html',
+        transformIndexHtml(html: string) {
+          if (!isVercelBuild) return html;
+          return html
+            .replace('<title>MoneyLedger', '<title>MoneyLedger*')
+            .replace('content="MoneyLedger —', 'content="MoneyLedger* —')
+            .replace('name="apple-mobile-web-app-title" content="MoneyLedger"', 'name="apple-mobile-web-app-title" content="MoneyLedger*"');
         },
       },
     ],

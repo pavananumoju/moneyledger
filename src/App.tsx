@@ -72,7 +72,7 @@ import {
   triggerHaptic,
 } from './utils/finance';
 import { clearCacheAndReloadApp } from './utils/appUpdate';
-import { APP_VERSION } from './version';
+import { APP_TITLE, APP_VERSION } from './version';
 import {
   capturePendingInviteFromUrl,
   clearPendingInvite,
@@ -915,7 +915,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#F8F9FA] dark:bg-[#0B1120] flex items-center justify-center">
         <div className="text-sm font-medium text-slate-500 dark:text-slate-400">
-          Loading MoneyLedger...
+          Loading {APP_TITLE}...
         </div>
       </div>
     );
@@ -1000,7 +1000,7 @@ export default function App() {
               className="inline-flex items-baseline gap-1.5 whitespace-nowrap shrink-0 text-left"
             >
               <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-                MoneyLedger
+                {APP_TITLE}
               </span>
               <span className="text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">
                 v{APP_VERSION}

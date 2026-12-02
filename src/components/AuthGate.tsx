@@ -22,6 +22,7 @@ import { AutoBackupSnapshot, loadAutoBackupSnapshot } from '../utils/backup';
 import { clearPendingInvite } from '../utils/inviteQr';
 import { PWAInstallButton } from './PWAInstallButton';
 import { QRScannerModal } from './QRScannerModal';
+import { APP_TITLE } from '../version';
 
 interface AuthGateProps {
   user: User | null;
@@ -172,7 +173,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     <div className="min-h-screen w-full overflow-x-clip bg-[#F8F9FA] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
       <header className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-wrap items-center justify-between gap-3 sm:gap-8">
         <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-          MoneyLedger
+          {APP_TITLE}
         </span>
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <PWAInstallButton variant="compact" />
