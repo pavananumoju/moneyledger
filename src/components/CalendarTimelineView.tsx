@@ -392,31 +392,59 @@ export const CalendarTimelineView: React.FC<CalendarTimelineViewProps> = ({
             {includeDate ? `${formatShortDate(tx.date)} · ` : ''}
             {tx.categoryName} · {isZeroAdv ? 'Unpaid booking' : tx.paidByName}
           </p>
-          {isPending ? (
-            <p className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold leading-snug">
-              {formatDisplayMoney(pending, currency, privacyMode)} balance due
-            </p>
-          ) : isPaidInFull ? (
-            <p className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium leading-snug">
-              <CheckCircle2 className="w-3 h-3 shrink-0" />
-              Paid in full
-            </p>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug">
+            {isPending ? (
+              <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                {formatDisplayMoney(pending, currency, privacyMode)} balance due
+              </span>
+            ) : isPaidInFull ? (
+              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                Paid in full
+              </span>
+            ) : null}
+            {(tx._sourceTx.additionalAmount || 0) > 0 && (
+              <span className="text-[11px] text-sky-600 dark:text-sky-400 font-medium">
+                +{formatDisplayMoney(tx._sourceTx.additionalAmount || 0, currency, privacyMode)} extra
+              </span>
+            )}
+            {(tx._sourceTx.tipAmount || 0) > 0 && (
+              <span className="text-[11px] text-violet-600 dark:text-violet-400 font-medium">
+                +{formatDisplayMoney(tx._sourceTx.tipAmount || 0, currency, privacyMode)} tip
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="text-right shrink-0">
+          <span
+            className={`block text-sm font-mono tabular-nums font-semibold ${
+              isPending
+                ? 'text-amber-700 dark:text-amber-300'
+                : tx.type === 'income'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : tx.type === 'savings' || tx.type === 'fd'
+                    ? 'text-teal-600 dark:text-teal-400'
+                    : 'text-slate-900 dark:text-white'
+            }`}
+          >
+            {tx.type === 'income' ? '+' : ''}
+            {formatDisplayMoney(tx.amount, currency, privacyMode)}
+          </span>
+          {pending > 0 && tx._sourceTx.totalAmount ? (
+            <span className="block text-[10px] font-mono tabular-nums text-amber-700/80 dark:text-amber-400/80">
+              Total: {formatDisplayMoney(tx._sourceTx.totalAmount, currency, privacyMode)}
+            </span>
+          ) : ((tx._sourceTx.additionalAmount || 0) > 0 || (tx._sourceTx.tipAmount || 0) > 0) ? (
+            <span className="block text-[10px] font-medium text-teal-700 dark:text-teal-300">
+              Total incl.{' '}
+              {(tx._sourceTx.tipAmount || 0) > 0 && (tx._sourceTx.additionalAmount || 0) > 0
+                ? 'extra & tip'
+                : (tx._sourceTx.tipAmount || 0) > 0
+                  ? 'tip'
+                  : 'extra'}
+            </span>
           ) : null}
         </div>
-        <span
-          className={`text-sm font-mono tabular-nums font-semibold shrink-0 ${
-            isPending
-              ? 'text-amber-700 dark:text-amber-300'
-              : tx.type === 'income'
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : tx.type === 'savings' || tx.type === 'fd'
-                  ? 'text-teal-600 dark:text-teal-400'
-                  : 'text-slate-900 dark:text-white'
-          }`}
-        >
-          {tx.type === 'income' ? '+' : ''}
-          {formatDisplayMoney(tx.amount, currency, privacyMode)}
-        </span>
       </button>
     );
   };

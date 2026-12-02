@@ -468,12 +468,15 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
   const handleSplit5050 = () => {
     if (members.length < 2) return;
+    const formExtras =
+      (Number(additionalAmount) > 0 ? Number(additionalAmount) : 0) +
+      (Number(tipAmount) > 0 ? Number(tipAmount) : 0);
     const base =
       isPartialPayment && Number(totalAmount) > 0
-        ? Number(totalAmount)
+        ? Math.round((Number(totalAmount) + formExtras) * 100) / 100
         : multiPayerSum > 0
           ? multiPayerSum
-          : Number(amount) || 0;
+          : Math.round(((Number(amount) || 0) + formExtras) * 100) / 100;
     if (base <= 0) {
       setError('Enter an amount in the first payment row (or Total Bill) before tapping Split 50/50.');
       return;
@@ -720,11 +723,28 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       }
 
       if (!usePartial) {
-        const allocatedExtras = Math.round(
+        const allocatedByLabel =
           parsed
             .filter((p) => EXTRA_TRANCHE_LABELS.has((p.label || '').trim()))
-            .reduce((s, p) => s + p.amount, 0) * 100
-        ) / 100;
+            .reduce((s, p) => s + p.amount, 0);
+        const hasLegacyExtraNote =
+          !!editingTx &&
+          parsed.some(
+            (p) =>
+              !EXTRA_TRANCHE_LABELS.has((p.label || '').trim()) &&
+              /\+[^\s]+\s*(?:extra|tip)\b/i.test(p.note || '')
+          );
+        const priorExtras = editingTx
+          ? (editingTx.additionalAmount || 0) + (editingTx.tipAmount || 0)
+          : 0;
+        const allocatedExtras =
+          Math.round(
+            (allocatedByLabel > 0
+              ? allocatedByLabel
+              : hasLegacyExtraNote
+                ? Math.min(extrasSum, priorExtras)
+                : 0) * 100
+          ) / 100;
         const extrasDelta = Math.round((extrasSum - allocatedExtras) * 100) / 100;
 
         if (extrasDelta > 0) {
@@ -747,7 +767,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 ...(extraNoteBits ? { note: extraNoteBits.slice(0, 200) } : {}),
               };
             } else {
-              const targetUid = effectivePaidByUid || currentUid;
+              const targetUid = parsed[0]?.paidByUid || effectivePaidByUid || currentUid;
               const targetMember = members.find((m) => m.uid === targetUid);
               parsed.push({
                 id: `pay_${Date.now().toString(36)}_ext`,
@@ -1055,6 +1075,16 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                             {editingTx.type === 'income' ? '+' : ''}
                             {formatMoney(editingTx.amount, currency)}
                           </p>
+                          {totalBill > editingTx.amount && (
+                            <p className="text-[11px] font-mono font-semibold text-slate-600 dark:text-slate-300 mt-0.5">
+                              Total: {formatMoney(totalBill, currency)}
+                            </p>
+                          )}
+                          {hasExtrasOrTip && (
+                            <p className="text-[11px] font-medium text-violet-600 dark:text-violet-400">
+                              incl. {formatMoney(existingAddl + existingTip, currency)} extra/tip
+                            </p>
+                          )}
                           {isZeroAdvance ? (
                             <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
                               ₹0 advance paid
@@ -1635,6 +1665,33 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                                   />
                                 </div>
                               )}
+                              {(() => {
+                                const qAddl = Number(quickExtraAmt) > 0 ? Math.round(Number(quickExtraAmt) * 100) / 100 : 0;
+                                const qTip = Number(quickTipAmt) > 0 ? Math.round(Number(quickTipAmt) * 100) / 100 : 0;
+                                const qSum = Math.round((qAddl + qTip) * 100) / 100;
+                                if (qSum <= 0) return null;
+                                const nextBillTotal = Math.round((totalBill + qSum) * 100) / 100;
+                                const nextPaid = quickExtraPaidNow
+                                  ? Math.round((editingTx.amount + qSum) * 100) / 100
+                                  : editingTx.amount;
+                                const nextPend = Math.max(0, Math.round((nextBillTotal - nextPaid) * 100) / 100);
+                                return (
+                                  <div className="rounded-lg border border-teal-200/80 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 px-3 py-2 space-y-1 text-[11px]">
+                                    <div className="flex items-center justify-between gap-2 text-teal-900 dark:text-teal-200 font-semibold">
+                                      <span>New Total Bill (incl. extra/tip)</span>
+                                      <span className="font-mono tabular-nums">
+                                        {formatMoney(nextBillTotal, currency)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 text-teal-800/80 dark:text-teal-300/80">
+                                      <span>{quickExtraPaidNow ? 'New Paid Total' : 'New Pending Balance'}</span>
+                                      <span className="font-mono tabular-nums font-medium">
+                                        {formatMoney(quickExtraPaidNow ? nextPaid : nextPend, currency)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                               <button
                                 type="button"
                                 disabled={savingQuickExtra}
@@ -1844,7 +1901,11 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 {!((isPartialPayment || useMultiPayer) && type !== 'income') && (
                   <div className="min-w-0">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Amount ({getCurrencySymbol(currency)})
+                      {showExtrasFields &&
+                      ((Number(additionalAmount) > 0 ? Number(additionalAmount) : 0) +
+                        (Number(tipAmount) > 0 ? Number(tipAmount) : 0)) > 0
+                        ? `Base Amount (${getCurrencySymbol(currency)})`
+                        : `Amount (${getCurrencySymbol(currency)})`}
                     </label>
                     <input
                       type="number"
@@ -2050,7 +2111,11 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                     <div className="space-y-3 pt-1">
                       <div className="min-w-0">
                         <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                          Total Bill ({getCurrencySymbol(currency)})
+                          {showExtrasFields &&
+                          ((Number(additionalAmount) > 0 ? Number(additionalAmount) : 0) +
+                            (Number(tipAmount) > 0 ? Number(tipAmount) : 0)) > 0
+                            ? `Base Bill (${getCurrencySymbol(currency)})`
+                            : `Total Bill (${getCurrencySymbol(currency)})`}
                         </label>
                         <input
                           type="number"
@@ -2330,14 +2395,39 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                         ))}
                       </div>
 
-                      <div className="rounded-xl border border-teal-200/80 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 px-3.5 py-2 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-teal-900 dark:text-teal-200">
-                          Combined Paid Total
-                        </span>
-                        <span className="text-sm font-mono font-bold tabular-nums text-teal-800 dark:text-teal-200">
-                          {formatMoney(multiPayerSum, currency)}
-                        </span>
-                      </div>
+                      {(() => {
+                        const addlNum = Number(additionalAmount) > 0 ? Number(additionalAmount) : 0;
+                        const tipNum = Number(tipAmount) > 0 ? Number(tipAmount) : 0;
+                        const exSum = Math.round((addlNum + tipNum) * 100) / 100;
+                        const unalloc = !isPartialPayment
+                          ? Math.max(0, Math.round((exSum - multiPayerExtrasAllocated) * 100) / 100)
+                          : 0;
+                        const combinedWithExtras = Math.round((multiPayerSum + unalloc) * 100) / 100;
+                        return (
+                          <div className="rounded-xl border border-teal-200/80 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 px-3.5 py-2 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="block text-[11px] font-medium text-teal-900 dark:text-teal-200">
+                                {unalloc > 0
+                                  ? extrasPaidNowInMulti
+                                    ? 'Combined Total (incl. Extra/Tip)'
+                                    : 'Combined Paid (+ Pending Extra/Tip)'
+                                  : 'Combined Paid Total'}
+                              </span>
+                              {unalloc > 0 && (
+                                <span className="block text-[10px] text-teal-700/90 dark:text-teal-300/90 font-mono tabular-nums">
+                                  Payments {formatMoney(multiPayerSum, currency)} + Extra/Tip {formatMoney(unalloc, currency)}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-sm font-mono font-bold tabular-nums text-teal-800 dark:text-teal-200 shrink-0">
+                              {formatMoney(
+                                unalloc > 0 && extrasPaidNowInMulti ? combinedWithExtras : multiPayerSum,
+                                currency
+                              )}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

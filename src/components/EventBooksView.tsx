@@ -1179,11 +1179,20 @@ export const EventBooksView: React.FC<EventBooksViewProps> = ({
                             >
                               {formatDisplayMoney(tx.amount, currency, privacyMode)}
                             </span>
-                            {pending > 0 && tx.totalAmount && (
+                            {pending > 0 && tx.totalAmount ? (
                               <span className="block text-[11px] font-mono tabular-nums text-amber-700/80 dark:text-amber-400/80">
-                                of {formatDisplayMoney(tx.totalAmount, currency, privacyMode)}
+                                Total: {formatDisplayMoney(tx.totalAmount, currency, privacyMode)}
                               </span>
-                            )}
+                            ) : ((tx.additionalAmount || 0) > 0 || (tx.tipAmount || 0) > 0) ? (
+                              <span className="block text-[10px] font-medium text-teal-700 dark:text-teal-300">
+                                Total incl.{' '}
+                                {(tx.tipAmount || 0) > 0 && (tx.additionalAmount || 0) > 0
+                                  ? 'extra & tip'
+                                  : (tx.tipAmount || 0) > 0
+                                    ? 'tip'
+                                    : 'extra'}
+                              </span>
+                            ) : null}
                             {isPending && (
                               <span className="mt-1 inline-block px-2 py-0.5 rounded-md bg-amber-600 text-white text-[10px] font-semibold">
                                 Pay Balance

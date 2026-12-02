@@ -1315,8 +1315,42 @@ export async function recordBalancePayment(
     ...(combinedTrancheNote ? { note: combinedTrancheNote } : {}),
   };
 
+  const basePay = Math.max(0, Math.round((safePay - addedBill) * 100) / 100);
+  const extraTrancheLabel =
+    deltaTip > 0 && deltaExtra > 0
+      ? 'Extra + Tip'
+      : deltaTip > 0
+        ? 'Tip'
+        : 'Additional Charge';
+  const extraTrancheNote = clampStr(
+    [payment.extraNote?.trim(), payment.tipNote?.trim()].filter(Boolean).join(' · '),
+    200
+  );
+  const canSplitExtraTranche =
+    addedBill > 0 && basePay > 0 && existingPayments.length <= 10;
+
   let nextPayments: TransactionPayment[];
-  if (existingPayments.length >= 12) {
+  if (canSplitExtraTranche) {
+    const baseTranche: TransactionPayment = {
+      id: generateId('pay'),
+      amount: basePay,
+      date: safeDate,
+      paidByUid: sanitizeUidForRule(payment.paidByUid, origTx.paidByUid),
+      paidByName: safePayerName,
+      label: wasZeroAdvance ? (isFinal ? 'Full Payment' : 'Advance') : isFinal ? 'Final Balance' : 'Installment',
+      ...(payment.notes?.trim() ? { note: clampStr(payment.notes.trim(), 200) } : {}),
+    };
+    const extraTranche: TransactionPayment = {
+      id: generateId('pay'),
+      amount: addedBill,
+      date: safeDate,
+      paidByUid: sanitizeUidForRule(payment.paidByUid, origTx.paidByUid),
+      paidByName: safePayerName,
+      label: extraTrancheLabel,
+      ...(extraTrancheNote ? { note: extraTrancheNote } : {}),
+    };
+    nextPayments = [...existingPayments, baseTranche, extraTranche];
+  } else if (existingPayments.length >= 12) {
     const last = existingPayments[existingPayments.length - 1];
     if (last.paidByUid === newTranche.paidByUid && last.date === newTranche.date) {
       nextPayments = [
